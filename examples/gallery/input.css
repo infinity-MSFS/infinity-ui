@@ -1,0 +1,10 @@
+@import "../../style/infinity-ui.css";
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body {
+    background-color: #000;
+}

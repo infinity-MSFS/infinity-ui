@@ -1,0 +1,12 @@
+[package]
+name = "gallery"
+description = "Live gallery for every infinity-ui component."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+infinity-ui = { workspace = true, features = ["csr"] }
+leptos = { workspace = true, features = ["csr"] }
+console_error_panic_hook = "0.1"

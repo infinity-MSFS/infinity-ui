@@ -1,0 +1,55 @@
+[package]
+name = "infinity-ui"
+description = "Frosted-glass component library for Leptos: forms, overlays, docs shell, site chrome, and an accent ramp you retheme with seven CSS variables."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["leptos", "components", "ui", "wasm", "tailwind"]
+categories = ["gui", "wasm", "web-programming"]
+repository = "https://github.com/infinity-MSFS/infinity-ui"
+
+[dependencies]
+leptos = { workspace = true }
+wasm-bindgen = { workspace = true }
+js-sys = { workspace = true }
+
+[dependencies.web-sys]
+workspace = true
+features = [
+  "Clipboard",
+  "CssStyleDeclaration",
+  "Document",
+  "DomRect",
+  "DomTokenList",
+  "Element",
+  "Event",
+  "EventTarget",
+  "HtmlCanvasElement",
+  "HtmlElement",
+  "HtmlInputElement",
+  "HtmlTextAreaElement",
+  "IntersectionObserver",
+  "IntersectionObserverEntry",
+  "IntersectionObserverInit",
+  "KeyboardEvent",
+  "History",
+  "Location",
+  "MouseEvent",
+  "Navigator",
+  "Node",
+  "ResizeObserver",
+  "ResizeObserverEntry",
+  "ScrollBehavior",
+  "ScrollToOptions",
+  "WebGlRenderingContext",
+  "Window",
+]
+
+[features]
+default = ["csr"]
+csr = ["leptos/csr"]
+hydrate = ["leptos/hydrate"]
+ssr = ["leptos/ssr"]
