@@ -13,7 +13,7 @@ use leptos::prelude::*;
 
 use crate::cn;
 use crate::components::Avatar;
-use crate::hooks::{use_click_outside, use_escape};
+use crate::hooks::{use_click_outside_all, use_escape};
 use crate::icons::{Icon, IconData};
 use crate::style::{FOCUS_RING, GLASS_RAISED, TRANSITION};
 use crate::theme::{Size, Tone};
@@ -83,10 +83,12 @@ pub fn AccountMenu(
 ) -> impl IntoView {
     let open = RwSignal::new(false);
     let root: NodeRef<Div> = NodeRef::new();
+    let panel: NodeRef<Div> = NodeRef::new();
     let trigger: NodeRef<Button> = NodeRef::new();
     let position = RwSignal::new(None::<(f64, f64)>);
 
-    use_click_outside(root, move || open.set(false));
+    // The panel is portalled out of `root`, so it has to be named separately.
+    use_click_outside_all(vec![root, panel], move || open.set(false));
     use_escape(move || open.set(false));
 
     let name_value = StoredValue::new_local(name);
@@ -228,6 +230,7 @@ pub fn AccountMenu(
             <Portal>
                 <Show when=move || open.get() && position.get().is_some()>
                     <div
+                        node_ref=panel
                         class=cn!(
                             "iui-pop fixed z-[9999] w-72 overflow-hidden rounded-xl",
                             GLASS_RAISED,

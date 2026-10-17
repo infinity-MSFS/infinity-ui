@@ -10,14 +10,21 @@ use wasm_bindgen::JsCast;
 pub const SCROLL_OFFSET_PX: f64 = 8.0 * 16.0;
 
 pub fn use_click_outside(node: NodeRef<Div>, on_outside: impl Fn() + 'static) {
+    use_click_outside_all(vec![node], on_outside);
+}
+
+/// [`use_click_outside`] for a widget that spans more than one subtree — a
+/// trigger plus a panel portalled to `<body>`. A press inside any of `nodes`
+/// counts as inside; without this, pressing a portalled row closes the panel
+/// on `mousedown` and unmounts it before its `click` can fire.
+pub fn use_click_outside_all(nodes: Vec<NodeRef<Div>>, on_outside: impl Fn() + 'static) {
     let handle = window_event_listener(ev::mousedown, move |ev| {
-        let Some(root) = node.get_untracked() else {
+        let target = ev.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok());
+        let mut mounted = nodes.iter().filter_map(|n| n.get_untracked()).peekable();
+        if mounted.peek().is_none() {
             return;
-        };
-        let inside = ev
-            .target()
-            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
-            .is_some_and(|t| root.contains(Some(&t)));
+        }
+        let inside = target.is_some_and(|t| mounted.any(|root| root.contains(Some(&t))));
 
         if !inside {
             on_outside();
