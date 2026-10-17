@@ -144,11 +144,15 @@ pub fn SplitButton(
                                 <a
                                     href=action.href.clone()
                                     on:click=move |_| fire(&target)
-                                    class=cn!(
-                                        "flex flex-1 items-center justify-center gap-2 rounded-l-lg px-5 py-3 font-semibold shadow-lg",
-                                        solid,
-                                        TRANSITION,
-                                    )
+                                    class=move || {
+                                        cn!(
+                                            "flex flex-1 items-center justify-center gap-2 px-5 py-3 font-semibold shadow-lg",
+                                            // Square off only where the menu trigger sits against it.
+                                            if has_both.get() { "rounded-l-lg" } else { "rounded-lg" },
+                                            solid,
+                                            TRANSITION,
+                                        )
+                                    }
                                 >
                                     {icon.map(|i| view! { <Icon icon=i class="h-4 w-4" /> })}
                                     {label}
