@@ -45,11 +45,22 @@ features = [
   "ScrollBehavior",
   "ScrollToOptions",
   "WebGlRenderingContext",
+  "WebGlTexture",
+  "WebGlUniformLocation",
+  "WebGlShader",
+  "WebGlProgram",
+  "WebGlBuffer",
+  "HtmlDivElement",
+  "WheelEvent",
+  "PointerEvent",
   "Window",
 ]
 
 [features]
 default = ["csr"]
+# Components made for the vantrel desktop app: its 3D theatre globe and
+# tactical HUD pieces. Off unless asked for.
+vantrel = []
 csr = ["leptos/csr"]
 hydrate = ["leptos/hydrate"]
 ssr = ["leptos/ssr"]

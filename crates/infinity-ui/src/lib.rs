@@ -7,6 +7,8 @@ pub mod hooks;
 pub mod icons;
 pub mod style;
 pub mod theme;
+#[cfg(feature = "vantrel")]
+pub mod vantrel;
 
 pub use components::*;
 pub use highlight::Lang;
