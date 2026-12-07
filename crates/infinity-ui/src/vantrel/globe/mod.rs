@@ -5,13 +5,17 @@
 //! WebGL 1. The Earth is ray-cast per pixel against the WGS-84 ellipsoid
 //! and shaded from a land mask; coastlines and the graticule are lines on
 //! it; units are small meshes. Everything is placed relative to the eye in
-//! f64 so close views stay steady. Labels are DOM above the canvas.
+//! f64 so close views stay steady. Labels are DOM above the canvas, placed
+//! clear of each other or left out. Changes to the camera's signals fly
+//! there; dragging and the wheel follow at once.
 //!
 //! The base map is Natural Earth 1:50m (public domain), see `data/`.
 
 mod basemap;
 mod camera;
+mod flight;
 mod gl;
+mod labels;
 mod math;
 mod overlay;
 mod render;
@@ -26,6 +30,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::Closure;
 
 use camera::Pose;
+use flight::{Motion, View};
 use render::{Placed, Renderer, parse_channels};
 
 /// A point on the WGS-84 ellipsoid, degrees.
@@ -141,6 +146,9 @@ impl Default for GlobeLayers {
 
 /// The view, shared between the globe and whatever drives it (buttons,
 /// "centre on me"). Every field is a signal, so the struct is `Copy`.
+///
+/// The signals say where the view should be. Set them and the globe flies
+/// there; it does not jump.
 #[derive(Debug, Clone, Copy)]
 pub struct GlobeCamera {
     /// The point the camera looks at, on the surface.
@@ -156,6 +164,10 @@ pub struct GlobeCamera {
 impl GlobeCamera {
     pub const MIN_RANGE_M: f64 = 2_000.0;
     pub const MAX_RANGE_M: f64 = 40_000_000.0;
+    /// What `toggle_tilt` tilts to.
+    pub const TILTED_DEG: f64 = 55.0;
+    /// The farthest `toggle_tilt` leaves the view; tilt fades out beyond.
+    pub const TILT_RANGE_M: f64 = 1_500_000.0;
 
     pub fn new(target: GeoPoint, range_m: f64) -> Self {
         Self {
@@ -185,8 +197,37 @@ impl GlobeCamera {
         self.tilt_deg.set(0.0);
     }
 
+    /// Between looking straight down and looking toward the horizon. Tilt
+    /// only shows closer in, so a far view also comes in.
+    pub fn toggle_tilt(&self) {
+        if self.tilt_deg.get_untracked() > 1.0 {
+            self.tilt_deg.set(0.0);
+        } else {
+            self.tilt_deg.set(Self::TILTED_DEG);
+            if self.range_m.get_untracked() > Self::TILT_RANGE_M {
+                self.range_m.set(Self::TILT_RANGE_M);
+            }
+        }
+    }
+
     pub fn look_at(&self, at: GeoPoint) {
         self.target.set(at);
+    }
+
+    fn view(&self) -> Option<View> {
+        Some(View {
+            target: self.target.try_get_untracked()?,
+            range_m: self.range_m.try_get_untracked()?,
+            heading_deg: self.heading_deg.try_get_untracked()?,
+            tilt_deg: self.tilt_deg.try_get_untracked()?,
+        })
+    }
+
+    fn set_view(&self, v: View) {
+        self.target.set(v.target);
+        self.range_m.set(v.range_m);
+        self.heading_deg.set(v.heading_deg);
+        self.tilt_deg.set(v.tilt_deg);
     }
 }
 
@@ -262,6 +303,14 @@ const CLICK_SLOP_PX: f64 = 4.0;
 /// How close to a unit's symbol a click selects it.
 const HIT_PX: f64 = 16.0;
 
+/// The user takes the view: stop any flight where it is.
+fn take_over(motion: &RefCell<Motion>, camera: GlobeCamera) {
+    let held = motion.borrow_mut().hold();
+    if let Some(v) = held {
+        camera.set_view(v);
+    }
+}
+
 fn pose_of(camera: GlobeCamera, width: f64, height: f64) -> Option<Pose> {
     Some(Pose::new(
         camera.target.try_get_untracked()?,
@@ -299,6 +348,7 @@ fn globe_view(p: Props) -> impl IntoView {
     let placed: Rc<RefCell<Vec<Placed>>> = Rc::default();
     let failed = RwSignal::new(None::<String>);
     let dragging = RwSignal::new(false);
+    let motion: Rc<RefCell<Motion>> = Rc::default();
 
     {
         let stop = stop.clone();
@@ -307,6 +357,7 @@ fn globe_view(p: Props) -> impl IntoView {
 
     {
         let placed = placed.clone();
+        let motion = motion.clone();
         Effect::new(move |started: Option<bool>| {
             if started == Some(true) {
                 return true;
@@ -327,6 +378,7 @@ fn globe_view(p: Props) -> impl IntoView {
                 },
                 stop.clone(),
                 placed.clone(),
+                motion.clone(),
                 failed,
             );
             true
@@ -347,12 +399,14 @@ fn globe_view(p: Props) -> impl IntoView {
 
     let down = {
         let drag = drag.clone();
+        let motion = motion.clone();
         move |ev: web_sys::PointerEvent| {
             let Some((x, y, _, _)) = local(&ev) else { return };
             let button = ev.button();
             if button != 0 && button != 2 {
                 return;
             }
+            take_over(&motion, camera);
             if let Some(el) = root.get_untracked() {
                 let _ = el.set_pointer_capture(ev.pointer_id());
             }
@@ -369,6 +423,7 @@ fn globe_view(p: Props) -> impl IntoView {
 
     let moved = {
         let drag = drag.clone();
+        let motion = motion.clone();
         move |ev: web_sys::PointerEvent| {
             let Some((x, y, w, h)) = local(&ev) else { return };
             let mut slot = drag.borrow_mut();
@@ -383,6 +438,7 @@ fn globe_view(p: Props) -> impl IntoView {
                 d.moved = true;
                 dragging.set(true);
             }
+            take_over(&motion, camera);
             let (dx, dy) = (x - d.last.0, y - d.last.1);
             let last = d.last;
             d.last = (x, y);
@@ -466,6 +522,7 @@ fn globe_view(p: Props) -> impl IntoView {
     let wheel = move |ev: web_sys::WheelEvent| {
         ev.prevent_default();
         let Some((x, y, w, h)) = local(&ev) else { return };
+        take_over(&motion, camera);
         let scale = match ev.delta_mode() {
             1 => 40.0,
             2 => 800.0,
@@ -578,6 +635,7 @@ fn run(
     frame: Frame,
     stop: Arc<AtomicBool>,
     placed: Rc<RefCell<Vec<Placed>>>,
+    motion: Rc<RefCell<Motion>>,
     failed: RwSignal<Option<String>>,
 ) {
     let mut renderer = match Renderer::new(&canvas) {
@@ -593,7 +651,7 @@ fn run(
     let tick: Tick = Rc::default();
     let again = tick.clone();
     let mut n: u32 = 0;
-    *tick.borrow_mut() = Some(Closure::new(move |_t: f64| {
+    *tick.borrow_mut() = Some(Closure::new(move |now_ms: f64| {
         if stop.load(Ordering::Relaxed) {
             again.borrow_mut().take();
             return;
@@ -612,8 +670,13 @@ fn run(
                 canvas.set_width(pw);
                 canvas.set_height(ph);
             }
+            let shown = frame
+                .camera
+                .view()
+                .map(|goal| motion.borrow_mut().advance(goal, now_ms, GlobeCamera::MAX_RANGE_M));
+            let pose = shown.map(|v| Pose::new(v.target, v.range_m, v.heading_deg, v.tilt_deg, cw, ch));
             let (Some(pose), Some(layers), Some(sel), Some(mk)) = (
-                pose_of(frame.camera, cw, ch),
+                pose,
                 frame.layers.try_get_untracked(),
                 frame.selected.try_get_untracked(),
                 frame.marker.try_get_untracked(),
