@@ -70,7 +70,8 @@ pub fn HudPanel(
     }
 }
 
-/// The symbol for a side: circle friendly, diamond hostile, square neutral.
+/// The symbol for a side: circle friendly, diamond hostile, dashed diamond
+/// unfriendly, square neutral.
 #[component]
 pub fn SideGlyph(
     #[prop(into)] side: Signal<Side>,
@@ -84,11 +85,13 @@ pub fn SideGlyph(
         let colour = side.css();
         let (shape, scale) = match side {
             Side::Friendly => ("border-radius:50%;", 1.0),
-            Side::Hostile => ("transform:rotate(45deg);", 0.82),
+            Side::Hostile | Side::Unfriendly => ("transform:rotate(45deg);", 0.82),
             Side::Neutral => ("", 0.85),
         };
         let edge = size * scale;
-        let fill = if outline {
+        let fill = if side == Side::Unfriendly {
+            format!("border:2px dashed {colour};background:transparent;")
+        } else if outline {
             format!("border:2px solid {colour};background:transparent;")
         } else {
             format!("background:{colour};")

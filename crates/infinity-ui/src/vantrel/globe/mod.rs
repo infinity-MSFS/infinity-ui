@@ -46,6 +46,8 @@ pub enum Side {
     #[default]
     Friendly,
     Hostile,
+    /// An adversary that is not to be engaged at will.
+    Unfriendly,
     Neutral,
 }
 
@@ -55,6 +57,7 @@ impl Side {
         match self {
             Side::Friendly => "#5cc8ff",
             Side::Hostile => "#ff8a4c",
+            Side::Unfriendly => "#ffc29a",
             Side::Neutral => "#e8d97a",
         }
     }
@@ -64,6 +67,7 @@ impl Side {
         match self {
             Side::Friendly => [0.361, 0.784, 1.0],
             Side::Hostile => [1.0, 0.541, 0.298],
+            Side::Unfriendly => [1.0, 0.761, 0.604],
             Side::Neutral => [0.910, 0.851, 0.478],
         }
     }
