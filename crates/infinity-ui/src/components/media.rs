@@ -6,6 +6,7 @@
 //! the cross-fade, the auto-advance timer and the overlay; the caller only
 //! supplies the items.
 
+use leptos::portal::Portal;
 use std::time::Duration;
 
 use leptos::prelude::*;
@@ -101,11 +102,7 @@ pub fn MediaGallery(
 
     let count = Signal::derive(move || items.with(Vec::len));
     let current = Signal::derive(move || {
-        items.with(|list| {
-            list.get(selected.get())
-                .or_else(|| list.first())
-                .cloned()
-        })
+        items.with(|list| list.get(selected.get()).or_else(|| list.first()).cloned())
     });
     let is_video = Signal::derive(move || current.get().is_some_and(|item| item.is_video()));
     // A bare `>` inside a `when` closure would close the tag as far as the
@@ -206,7 +203,10 @@ pub fn MediaGallery(
         }
     };
 
-    let stage_strip = strip("aspect-video rounded-lg hover:scale-105", "h-8 w-8 text-white");
+    let stage_strip = strip(
+        "aspect-video rounded-lg hover:scale-105",
+        "h-8 w-8 text-white",
+    );
     let overlay_strip = strip("h-16 w-16 shrink-0 rounded", "h-4 w-4 text-white");
     let stage_alt = alt_for.clone();
 
@@ -302,9 +302,19 @@ pub fn MediaGallery(
                 </div>
             </Show>
 
+            // Portalled to `<body>`: inside the page a transformed or
+            // filtered ancestor would make `fixed` relative to it (the
+            // viewer then grows with the page past the viewport) and trap
+            // its z-index under later content.
             <Show when=move || zoomed.get()>
+                {
+                    let overlay_strip = overlay_strip.clone();
+                    view! {
+                <Portal>
                 <div
-                    class="iui-fade fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-4"
+                    class="iui-fade fixed inset-0 z-[1000] flex h-dvh w-screen items-center justify-center overflow-hidden overscroll-contain bg-black p-4"
+                    role="dialog"
+                    aria-modal="true"
                     on:click=move |_| zoomed.set(false)
                 >
                     <button
@@ -353,7 +363,8 @@ pub fn MediaGallery(
                         </button>
                     </Show>
 
-                    <div class="relative max-h-[95vh] max-w-[95vw]" on:click=|ev| ev.stop_propagation()>
+                    // Leaves room for the counter above and the strip below.
+                    <div class="relative flex max-h-[calc(100dvh-11rem)] max-w-[calc(100vw-9rem)] items-center justify-center" on:click=|ev| ev.stop_propagation()>
                         <img
                             src=move || current.get().map(|item| item.url)
                             alt=move || {
@@ -361,7 +372,7 @@ pub fn MediaGallery(
                             }
                             class=move || {
                                 cn!(
-                                    "h-auto max-h-[95vh] w-auto max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-500",
+                                    "block h-auto max-h-[calc(100dvh-11rem)] w-auto max-w-full rounded-lg object-contain shadow-2xl transition-opacity duration-500",
                                     if fading.get() { "opacity-0" } else { "opacity-100" },
                                 )
                             }
@@ -374,6 +385,9 @@ pub fn MediaGallery(
                         </div>
                     </div>
                 </div>
+                </Portal>
+                    }
+                }
             </Show>
         </div>
     }
