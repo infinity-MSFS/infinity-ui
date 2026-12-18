@@ -416,10 +416,12 @@ fn follow_pointer(hover: &RefCell<Hover>, drawn: &Drawn, on_hover: OnHover) {
     }
 }
 
-/// What was drawn nearest to a pixel, within `reach_px` of it.
+/// What was drawn nearest to a pixel, within `reach_px` of it. Of several in
+/// one place it is the last, which is on top.
 fn hit(placed: &[Placed], x: f64, y: f64, reach_px: f64) -> Option<String> {
     placed
         .iter()
+        .rev()
         .map(|p| (p, (p.x - x).hypot(p.y - y)))
         .filter(|(_, dist)| *dist <= reach_px)
         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -1014,7 +1016,7 @@ mod tests {
         };
         let drawn = Drawn {
             units: vec![spot("1", 100.0)],
-            marks: vec![spot("a", 110.0), spot("b", 140.0)],
+            marks: vec![spot("a", 110.0), spot("below", 140.0), spot("b", 140.0)],
         };
         let at = |x: f64| {
             let Under { unit, mark } = drawn.at(x, 50.0);
@@ -1023,7 +1025,7 @@ mod tests {
         let pair = |unit: &str, mark: &str| (unit.to_owned(), mark.to_owned());
         assert_eq!(at(112.0), pair("1", ""), "nearer to the mark, but the unit is what moves away");
         assert_eq!(at(118.0), pair("", "a"));
-        assert_eq!(at(135.0), pair("", "b"));
+        assert_eq!(at(135.0), pair("", "b"), "the one on top");
         assert_eq!(at(170.0), pair("", ""));
     }
 }

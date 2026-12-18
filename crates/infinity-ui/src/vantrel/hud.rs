@@ -396,7 +396,8 @@ pub fn MapButton(
     }
 }
 
-/// A floating menu at a pixel position in its positioned parent.
+/// A floating menu at a pixel position in its positioned parent. It scrolls
+/// rather than reach below the end of that.
 #[component]
 pub fn HudMenu(
     #[prop(into)] x: Signal<f64>,
@@ -411,8 +412,8 @@ pub fn HudMenu(
         <div
             role="menu"
             aria-label=label
-            class="absolute z-30 w-[264px] rounded-xl border border-white/15 bg-black/90 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-md"
-            style=move || format!("left:{}px;top:{}px;", x.get(), y.get())
+            class="hud-scroll absolute z-30 w-[264px] overflow-y-auto rounded-xl border border-white/15 bg-black/90 p-1.5 shadow-2xl shadow-black/60 backdrop-blur-md"
+            style=move || format!("left:{}px;top:{y}px;max-height:calc(100% - {y}px - 8px);", x.get(), y = y.get())
             on:contextmenu=|ev| ev.prevent_default()
         >
             {header
