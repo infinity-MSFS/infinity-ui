@@ -633,6 +633,7 @@ pub mod hud_icons {
     );
     pub const MEASURE: IconData = IconData::new(r#"<path d="M3 17l6-6 4 4 8-8"/>"#);
     pub const SEND_TO: IconData = IconData::new(r#"<path d="M5 12h14M13 6l6 6-6 6"/>"#);
+    pub const DROP: IconData = IconData::new(r#"<path d="M12 3c4 5 6 8 6 11a6 6 0 0 1-12 0c0-3 2-6 6-11z"/>"#);
     pub const DIAMOND: IconData = IconData::new(r#"<path d="M12 3l9 9-9 9-9-9z"/>"#);
     pub const TILT: IconData = IconData::new(r#"<path d="M4 18h16M7 18l5-12 5 12"/>"#);
 }

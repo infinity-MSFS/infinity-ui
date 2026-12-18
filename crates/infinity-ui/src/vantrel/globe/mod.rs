@@ -19,6 +19,7 @@ mod labels;
 mod math;
 mod overlay;
 mod render;
+mod routes;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,6 +33,7 @@ use wasm_bindgen::prelude::Closure;
 use camera::Pose;
 use flight::{Motion, View};
 use render::{Placed, Renderer, parse_channels};
+pub use routes::{GlobeRoute, RoutePoint};
 
 /// A point on the WGS-84 ellipsoid, degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -85,7 +87,7 @@ pub enum UnitShape {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GlobeUnit {
     pub id: String,
-    /// First label line, e.g. a callsign.
+    /// First label line, e.g. a callsign. Without one there is no label.
     pub label: String,
     /// Second label line, e.g. a flight level.
     pub sub: Option<String>,
@@ -116,13 +118,29 @@ pub struct GlobeMarker {
     pub sub: Option<String>,
 }
 
-/// Where the globe was clicked: the point on the Earth, and the pixel within
-/// the globe's element (for placing a menu).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A click on the globe, and what was under the pointer.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct GlobeClick {
-    pub at: GeoPoint,
+    /// The unit clicked on, by its id.
+    pub unit: Option<String>,
+    /// The mark on a route clicked on, by the id of its point, if no unit
+    /// was.
+    pub mark: Option<String>,
+    /// The point on the Earth; `None` beside it.
+    pub at: Option<GeoPoint>,
+    /// The pixel within the globe's element, for placing a menu.
     pub x: f64,
     pub y: f64,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+/// Several units picked at once.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GlobePick {
+    pub units: Vec<String>,
+    /// Shift was held: add them to those picked already.
+    pub add: bool,
 }
 
 /// What the globe draws besides units.
@@ -243,21 +261,42 @@ impl Default for GlobeCamera {
 
 /// The globe. Fills its container; put it in a sized, positioned element.
 ///
-/// - Left-drag turns the globe, the wheel zooms, right- or ctrl-drag
-///   turns the heading and tilts.
-/// - A click on a unit calls `on_select` with its id; a click elsewhere on
-///   the Earth calls `on_pick`. A right-click on the Earth that did not
-///   drag calls `on_context`.
+/// - Middle-drag, or left-drag with Space held, turns the globe. So does a
+///   plain left-drag unless `boxing`, when it draws a box and calls `on_box`
+///   with the units inside.
+/// - The wheel zooms; right- or ctrl-drag turns the heading and tilts.
+/// - A click calls `on_click` and a right-click `on_context`, on a unit, the
+///   Earth or neither, unless the pointer dragged.
+/// - A double click on a unit calls `on_double` with it and then every other
+///   unit in view.
+/// - `on_hover` follows the unit under the pointer, and `on_hover_mark` the
+///   mark on a route.
 #[component]
 pub fn Globe(
     #[prop(into)] units: Signal<Vec<GlobeUnit>>,
-    #[prop(into, optional)] selected: Signal<Option<String>>,
-    #[prop(optional)] on_select: Option<Callback<String>>,
-    #[prop(optional)] on_pick: Option<Callback<GlobeClick>>,
+    #[prop(into, optional)] selected: Signal<Vec<String>>,
+    /// Drawn highlighted. Not only what `on_hover` reports: a list beside the
+    /// globe can point a unit out as well.
+    #[prop(into, optional)]
+    hovered: Signal<Option<String>>,
+    #[prop(optional)] on_click: Option<Callback<GlobeClick>>,
     #[prop(optional)] on_context: Option<Callback<GlobeClick>>,
+    #[prop(optional)] on_double: Option<Callback<Vec<String>>>,
+    #[prop(optional)] on_hover: Option<Callback<Option<String>>>,
+    #[prop(optional)] on_hover_mark: Option<Callback<Option<String>>>,
+    #[prop(optional)] on_box: Option<Callback<GlobePick>>,
+    /// A left-drag draws a box.
+    #[prop(into, optional)]
+    boxing: Signal<bool>,
     #[prop(optional)] camera: Option<GlobeCamera>,
     #[prop(into, optional)] layers: Signal<GlobeLayers>,
     #[prop(into, optional)] marker: Signal<Option<GlobeMarker>>,
+    /// Where units are to go.
+    #[prop(into, optional)]
+    routes: Signal<Vec<GlobeRoute>>,
+    /// The mark on them that is picked, by the id of its point.
+    #[prop(into, optional)]
+    picked_mark: Signal<Option<String>>,
     /// Show a crosshair cursor, e.g. while placing.
     #[prop(into, optional)]
     crosshair: Signal<bool>,
@@ -266,12 +305,19 @@ pub fn Globe(
     globe_view(Props {
         units,
         selected,
-        on_select,
-        on_pick,
+        hovered,
+        on_click,
         on_context,
+        on_double,
+        on_hover,
+        on_hover_mark,
+        on_box,
+        boxing,
         camera: camera.unwrap_or_default(),
         layers,
         marker,
+        routes,
+        picked_mark,
         crosshair,
         class,
     })
@@ -279,13 +325,20 @@ pub fn Globe(
 
 struct Props {
     units: Signal<Vec<GlobeUnit>>,
-    selected: Signal<Option<String>>,
-    on_select: Option<Callback<String>>,
-    on_pick: Option<Callback<GlobeClick>>,
+    selected: Signal<Vec<String>>,
+    hovered: Signal<Option<String>>,
+    on_click: Option<Callback<GlobeClick>>,
     on_context: Option<Callback<GlobeClick>>,
+    on_double: Option<Callback<Vec<String>>>,
+    on_hover: Option<Callback<Option<String>>>,
+    on_hover_mark: Option<Callback<Option<String>>>,
+    on_box: Option<Callback<GlobePick>>,
+    boxing: Signal<bool>,
     camera: GlobeCamera,
     layers: Signal<GlobeLayers>,
     marker: Signal<Option<GlobeMarker>>,
+    routes: Signal<Vec<GlobeRoute>>,
+    picked_mark: Signal<Option<String>>,
     crosshair: Signal<bool>,
     class: String,
 }
@@ -294,18 +347,108 @@ struct Props {
 #[derive(Debug, Clone, Copy)]
 struct Drag {
     pointer: i32,
-    /// Turning heading and tilt rather than panning.
-    orbit: bool,
+    does: Does,
     button: i16,
     start: (f64, f64),
     last: (f64, f64),
     moved: bool,
 }
 
+/// What moving a held pointer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Does {
+    Pan,
+    /// Turn heading and tilt.
+    Orbit,
+    Box,
+}
+
+/// Where everything that can be pointed at was last drawn.
+#[derive(Debug, Default)]
+struct Drawn {
+    units: Vec<Placed>,
+    /// The marks on routes that have an id.
+    marks: Vec<Placed>,
+}
+
+impl Drawn {
+    /// The unit at a pixel, or the mark if there is none.
+    fn at(&self, x: f64, y: f64) -> Under {
+        let unit = hit(&self.units, x, y, HIT_PX);
+        let mark = if unit.is_none() { hit(&self.marks, x, y, MARK_HIT_PX) } else { None };
+        Under { unit, mark }
+    }
+}
+
+/// What is at a pixel: no more than one of the two.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Under {
+    unit: Option<String>,
+    mark: Option<String>,
+}
+
+/// The pointer over the globe, and what was last reported under it.
+#[derive(Debug, Default)]
+struct Hover {
+    at: Option<(f64, f64)>,
+    under: Under,
+}
+
+/// Whom to tell what is under the pointer.
+#[derive(Clone, Copy)]
+struct OnHover {
+    unit: Option<Callback<Option<String>>>,
+    mark: Option<Callback<Option<String>>>,
+}
+
+/// Follow what is under the pointer, reporting only changes.
+fn follow_pointer(hover: &RefCell<Hover>, drawn: &Drawn, on_hover: OnHover) {
+    let (before, now) = {
+        let mut hover = hover.borrow_mut();
+        let now = hover.at.map(|(x, y)| drawn.at(x, y)).unwrap_or_default();
+        (std::mem::replace(&mut hover.under, now.clone()), now)
+    };
+    if let Some(cb) = on_hover.unit.filter(|_| now.unit != before.unit) {
+        cb.try_run(now.unit);
+    }
+    if let Some(cb) = on_hover.mark.filter(|_| now.mark != before.mark) {
+        cb.try_run(now.mark);
+    }
+}
+
+/// What was drawn nearest to a pixel, within `reach_px` of it.
+fn hit(placed: &[Placed], x: f64, y: f64, reach_px: f64) -> Option<String> {
+    placed
+        .iter()
+        .map(|p| (p, (p.x - x).hypot(p.y - y)))
+        .filter(|(_, dist)| *dist <= reach_px)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(p, _)| p.id.clone())
+}
+
+/// The units whose symbols are between two corners.
+fn within(placed: &[Placed], a: (f64, f64), b: (f64, f64)) -> Vec<String> {
+    let inside = |v: f64, p: f64, q: f64| v >= p.min(q) && v <= p.max(q);
+    placed
+        .iter()
+        .filter(|p| inside(p.x, a.0, b.0) && inside(p.y, a.1, b.1))
+        .map(|p| p.id.clone())
+        .collect()
+}
+
+/// Whether a key press belongs to a field being typed in.
+fn is_typing(ev: &web_sys::KeyboardEvent) -> bool {
+    ev.target()
+        .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        .is_some_and(|e| matches!(e.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"))
+}
+
 /// Below this many pixels of travel a press is a click.
 const CLICK_SLOP_PX: f64 = 4.0;
 /// How close to a unit's symbol a click selects it.
 const HIT_PX: f64 = 16.0;
+/// And to a mark on a route.
+const MARK_HIT_PX: f64 = 12.0;
 
 /// The user takes the view: stop any flight where it is.
 fn take_over(motion: &RefCell<Motion>, camera: GlobeCamera) {
@@ -336,23 +479,44 @@ fn globe_view(p: Props) -> impl IntoView {
     let Props {
         units,
         selected,
-        on_select,
-        on_pick,
+        hovered,
+        on_click,
         on_context,
+        on_double,
+        on_hover,
+        on_hover_mark,
+        on_box,
+        boxing,
         camera,
         layers,
         marker,
+        routes,
+        picked_mark,
         crosshair,
         class,
     } = p;
+    let over_mark = RwSignal::new(false);
+    let on_hover = OnHover {
+        unit: on_hover,
+        mark: Some(Callback::new(move |mark: Option<String>| {
+            over_mark.set(mark.is_some());
+            if let Some(cb) = on_hover_mark {
+                cb.run(mark);
+            }
+        })),
+    };
     let root: NodeRef<leptos::html::Div> = NodeRef::new();
     let canvas: NodeRef<leptos::html::Canvas> = NodeRef::new();
     let layer: NodeRef<leptos::html::Div> = NodeRef::new();
     let stop = Arc::new(AtomicBool::new(false));
-    let placed: Rc<RefCell<Vec<Placed>>> = Rc::default();
+    let drawn: Rc<RefCell<Drawn>> = Rc::default();
     let failed = RwSignal::new(None::<String>);
-    let dragging = RwSignal::new(false);
+    let dragging = RwSignal::new(None::<Does>);
     let motion: Rc<RefCell<Motion>> = Rc::default();
+    let hover: Rc<RefCell<Hover>> = Rc::default();
+    // The box being drawn, as two corners.
+    let corners = RwSignal::new(None::<((f64, f64), (f64, f64))>);
+    let space = RwSignal::new(false);
 
     {
         let stop = stop.clone();
@@ -360,8 +524,9 @@ fn globe_view(p: Props) -> impl IntoView {
     }
 
     {
-        let placed = placed.clone();
+        let drawn = drawn.clone();
         let motion = motion.clone();
+        let hover = hover.clone();
         Effect::new(move |started: Option<bool>| {
             if started == Some(true) {
                 return true;
@@ -376,18 +541,44 @@ fn globe_view(p: Props) -> impl IntoView {
                 Frame {
                     units,
                     selected,
+                    hovered,
+                    on_hover,
                     camera,
                     layers,
                     marker,
+                    routes,
+                    picked_mark,
+                    failed,
                 },
                 stop.clone(),
-                placed.clone(),
+                drawn.clone(),
+                hover.clone(),
                 motion.clone(),
-                failed,
             );
             true
         });
     }
+
+    // Space turns a left-drag into a pan. Over the globe it must not also
+    // press whichever button was clicked last.
+    let over = RwSignal::new(false);
+    let held = window_event_listener(leptos::ev::keydown, move |ev| {
+        if ev.key() == " " && over.get_untracked() && !is_typing(&ev) {
+            ev.prevent_default();
+            space.set(true);
+        }
+    });
+    let released = window_event_listener(leptos::ev::keyup, move |ev| {
+        if ev.key() == " " {
+            space.set(false);
+        }
+    });
+    let left = window_event_listener(leptos::ev::blur, move |_| space.set(false));
+    on_cleanup(move || {
+        held.remove();
+        released.remove();
+        left.remove();
+    });
 
     let drag: Rc<RefCell<Option<Drag>>> = Rc::default();
     let local = move |ev: &web_sys::MouseEvent| -> Option<(f64, f64, f64, f64)> {
@@ -407,16 +598,28 @@ fn globe_view(p: Props) -> impl IntoView {
         move |ev: web_sys::PointerEvent| {
             let Some((x, y, _, _)) = local(&ev) else { return };
             let button = ev.button();
-            if button != 0 && button != 2 {
+            let does = match button {
+                1 => Does::Pan,
+                2 => Does::Orbit,
+                0 if space.get_untracked() => Does::Pan,
+                0 if ev.ctrl_key() => Does::Orbit,
+                0 if boxing.get_untracked() => Does::Box,
+                0 => Does::Pan,
+                _ => return,
+            };
+            // One at a time: a second button does not interrupt a drag.
+            if drag.borrow().is_some() {
                 return;
             }
-            take_over(&motion, camera);
+            if does != Does::Box {
+                take_over(&motion, camera);
+            }
             if let Some(el) = root.get_untracked() {
                 let _ = el.set_pointer_capture(ev.pointer_id());
             }
             *drag.borrow_mut() = Some(Drag {
                 pointer: ev.pointer_id(),
-                orbit: button == 2 || ev.ctrl_key(),
+                does,
                 button,
                 start: (x, y),
                 last: (x, y),
@@ -428,8 +631,10 @@ fn globe_view(p: Props) -> impl IntoView {
     let moved = {
         let drag = drag.clone();
         let motion = motion.clone();
+        let hover = hover.clone();
         move |ev: web_sys::PointerEvent| {
             let Some((x, y, w, h)) = local(&ev) else { return };
+            hover.borrow_mut().at = drag.borrow().is_none_or(|d| !d.moved).then_some((x, y));
             let mut slot = drag.borrow_mut();
             let Some(d) = slot.as_mut() else { return };
             if d.pointer != ev.pointer_id() {
@@ -440,13 +645,17 @@ fn globe_view(p: Props) -> impl IntoView {
             }
             if !d.moved {
                 d.moved = true;
-                dragging.set(true);
+                dragging.set(Some(d.does));
+            }
+            if d.does == Does::Box {
+                corners.set(Some((d.start, (x, y))));
+                return;
             }
             take_over(&motion, camera);
             let (dx, dy) = (x - d.last.0, y - d.last.1);
             let last = d.last;
             d.last = (x, y);
-            if d.orbit {
+            if d.does == Does::Orbit {
                 camera.heading_deg.update(|v| *v = (*v - dx * 0.25).rem_euclid(360.0));
                 camera.tilt_deg.update(|v| *v = (*v - dy * 0.25).clamp(0.0, 80.0));
                 return;
@@ -480,38 +689,71 @@ fn globe_view(p: Props) -> impl IntoView {
 
     let up = {
         let drag = drag.clone();
-        let placed = placed.clone();
+        let drawn = drawn.clone();
         move |ev: web_sys::PointerEvent| {
+            if drag.borrow().is_none_or(|d| d.button != ev.button()) {
+                return;
+            }
             let Some(d) = drag.borrow_mut().take() else { return };
             if let Some(el) = root.get_untracked() {
                 let _ = el.release_pointer_capture(d.pointer);
             }
-            dragging.set(false);
-            if d.moved {
-                return;
-            }
+            dragging.set(None);
+            corners.set(None);
             let Some((x, y, w, h)) = local(&ev) else { return };
-            let Some(pose) = pose_of(camera, w, h) else { return };
-            let click = |at: GeoPoint| GlobeClick { at, x, y };
-            if d.button == 2 {
-                if let (Some(cb), Some(at)) = (on_context, pose.pick(x, y)) {
-                    cb.run(click(at));
+            if d.moved {
+                if let (Does::Box, Some(cb)) = (d.does, on_box) {
+                    let units = within(&drawn.borrow().units, d.start, (x, y));
+                    cb.run(GlobePick {
+                        units,
+                        add: ev.shift_key(),
+                    });
                 }
                 return;
             }
-            let hit = placed
-                .borrow()
-                .iter()
-                .map(|p| (p.id.clone(), (p.x - x).hypot(p.y - y)))
-                .filter(|(_, dist)| *dist <= HIT_PX)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((id, _)) = hit {
-                if let Some(cb) = on_select {
-                    cb.run(id);
-                }
-            } else if let (Some(cb), Some(at)) = (on_pick, pose.pick(x, y)) {
-                cb.run(click(at));
-            }
+            let Some(cb) = (match d.button {
+                0 => on_click,
+                2 => on_context,
+                _ => None,
+            }) else {
+                return;
+            };
+            let Under { unit, mark } = drawn.borrow().at(x, y);
+            cb.run(GlobeClick {
+                unit,
+                mark,
+                at: pose_of(camera, w, h).and_then(|pose| pose.pick(x, y)),
+                x,
+                y,
+                shift: ev.shift_key(),
+                alt: ev.alt_key(),
+            });
+        }
+    };
+
+    let double = {
+        let drawn = drawn.clone();
+        move |ev: web_sys::MouseEvent| {
+            let (Some(cb), Some((x, y, w, h))) = (on_double, local(&ev)) else { return };
+            let units = {
+                let placed = &drawn.borrow().units;
+                let Some(unit) = hit(placed, x, y, HIT_PX) else { return };
+                let mut units = within(placed, (0.0, 0.0), (w, h));
+                units.retain(|id| *id != unit);
+                units.insert(0, unit);
+                units
+            };
+            cb.run(units);
+        }
+    };
+
+    let leave = {
+        let hover = hover.clone();
+        move |_: web_sys::PointerEvent| {
+            over.set(false);
+            hover.borrow_mut().at = None;
+            // At once, so that what the pointer went on to has the last word.
+            follow_pointer(&hover, &Drawn::default(), on_hover);
         }
     };
 
@@ -519,7 +761,8 @@ fn globe_view(p: Props) -> impl IntoView {
         let drag = drag.clone();
         move |_: web_sys::PointerEvent| {
             drag.borrow_mut().take();
-            dragging.set(false);
+            dragging.set(None);
+            corners.set(None);
         }
     };
 
@@ -550,12 +793,14 @@ fn globe_view(p: Props) -> impl IntoView {
     };
 
     let cursor = move || {
-        if crosshair.get() {
-            "crosshair"
-        } else if dragging.get() {
-            "grabbing"
-        } else {
-            "grab"
+        match dragging.get() {
+            Some(Does::Pan | Does::Orbit) => "grabbing",
+            Some(Does::Box) => "crosshair",
+            None if space.get() => "grab",
+            None if crosshair.get() => "crosshair",
+            None if over_mark.get() || hovered.with(Option::is_some) => "pointer",
+            None if boxing.get() => "default",
+            None => "grab",
         }
     };
 
@@ -569,11 +814,40 @@ fn globe_view(p: Props) -> impl IntoView {
             on:pointermove=moved
             on:pointerup=up
             on:pointercancel=cancel
+            on:pointerenter=move |_| over.set(true)
+            on:pointerleave=leave
+            on:dblclick=double
+            // The middle button pans, rather than start the browser's own
+            // scrolling.
+            on:mousedown=|ev: web_sys::MouseEvent| {
+                if ev.button() == 1 {
+                    ev.prevent_default();
+                }
+            }
             on:wheel=wheel
             on:contextmenu=|ev: web_sys::MouseEvent| ev.prevent_default()
         >
             <canvas node_ref=canvas class="absolute inset-0 block h-full w-full"></canvas>
             <div node_ref=layer class="pointer-events-none absolute inset-0 overflow-hidden"></div>
+            {move || {
+                corners
+                    .get()
+                    .map(|((ax, ay), (bx, by))| {
+                        let style = format!(
+                            "left:{}px;top:{}px;width:{}px;height:{}px;",
+                            ax.min(bx),
+                            ay.min(by),
+                            (ax - bx).abs(),
+                            (ay - by).abs(),
+                        );
+                        view! {
+                            <div
+                                class="pointer-events-none absolute border border-accent-400 bg-accent-400/10"
+                                style=style
+                            ></div>
+                        }
+                    })
+            }}
             {move || {
                 failed
                     .get()
@@ -593,10 +867,16 @@ fn globe_view(p: Props) -> impl IntoView {
 #[derive(Clone, Copy)]
 struct Frame {
     units: Signal<Vec<GlobeUnit>>,
-    selected: Signal<Option<String>>,
+    selected: Signal<Vec<String>>,
+    hovered: Signal<Option<String>>,
+    on_hover: OnHover,
     camera: GlobeCamera,
     layers: Signal<GlobeLayers>,
     marker: Signal<Option<GlobeMarker>>,
+    routes: Signal<Vec<GlobeRoute>>,
+    picked_mark: Signal<Option<String>>,
+    /// Set if the globe cannot be drawn.
+    failed: RwSignal<Option<String>>,
 }
 
 fn read_accent(r: &mut Renderer) {
@@ -638,14 +918,14 @@ fn run(
     layer: web_sys::HtmlElement,
     frame: Frame,
     stop: Arc<AtomicBool>,
-    placed: Rc<RefCell<Vec<Placed>>>,
+    drawn: Rc<RefCell<Drawn>>,
+    hover: Rc<RefCell<Hover>>,
     motion: Rc<RefCell<Motion>>,
-    failed: RwSignal<Option<String>>,
 ) {
     let mut renderer = match Renderer::new(&canvas) {
         Ok(r) => r,
         Err(e) => {
-            failed.set(Some(e));
+            frame.failed.set(Some(e));
             return;
         }
     };
@@ -679,26 +959,71 @@ fn run(
                 .view()
                 .map(|goal| motion.borrow_mut().advance(goal, now_ms, GlobeCamera::MAX_RANGE_M));
             let pose = shown.map(|v| Pose::new(v.target, v.range_m, v.heading_deg, v.tilt_deg, cw, ch));
-            let (Some(pose), Some(layers), Some(sel), Some(mk)) = (
+            let (Some(pose), Some(layers), Some(sel), Some(hovered), Some(mk), Some(picked)) = (
                 pose,
                 frame.layers.try_get_untracked(),
                 frame.selected.try_get_untracked(),
+                frame.hovered.try_get_untracked(),
                 frame.marker.try_get_untracked(),
+                frame.picked_mark.try_get_untracked(),
             ) else {
                 again.borrow_mut().take();
                 return;
             };
+            let over = hover.borrow().under.mark.clone();
             let done = frame.units.try_with_untracked(|units| {
                 let spots = renderer.frame(&pose, pw as i32, ph as i32, dpr, units, layers);
-                overlay.sync(&pose, units, &spots, sel.as_deref(), layers.labels, mk.as_ref());
-                *placed.borrow_mut() = spots;
+                let marks = frame.routes.try_with_untracked(|routes| {
+                    let shown = overlay::Shown {
+                        units,
+                        routes,
+                        marker: mk.as_ref(),
+                        selected: &sel,
+                        hovered: hovered.as_deref(),
+                        marks: [over.as_deref(), picked.as_deref()],
+                        labels: layers.labels,
+                    };
+                    overlay.sync(&pose, &spots, &shown)
+                })?;
+                *drawn.borrow_mut() = Drawn { units: spots, marks };
+                Some(())
             });
-            if done.is_none() {
+            if done.flatten().is_none() {
                 again.borrow_mut().take();
                 return;
             }
+            // Units move and so does the view, whether or not the pointer
+            // does.
+            follow_pointer(&hover, &drawn.borrow(), frame.on_hover);
         }
         request(&again);
     }));
     request(&tick);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_unit_is_pointed_at_before_a_mark() {
+        let spot = |id: &str, x: f64| Placed {
+            id: id.to_owned(),
+            x,
+            y: 50.0,
+        };
+        let drawn = Drawn {
+            units: vec![spot("1", 100.0)],
+            marks: vec![spot("a", 110.0), spot("b", 140.0)],
+        };
+        let at = |x: f64| {
+            let Under { unit, mark } = drawn.at(x, 50.0);
+            (unit.unwrap_or_default(), mark.unwrap_or_default())
+        };
+        let pair = |unit: &str, mark: &str| (unit.to_owned(), mark.to_owned());
+        assert_eq!(at(112.0), pair("1", ""), "nearer to the mark, but the unit is what moves away");
+        assert_eq!(at(118.0), pair("", "a"));
+        assert_eq!(at(135.0), pair("", "b"));
+        assert_eq!(at(170.0), pair("", ""));
+    }
 }

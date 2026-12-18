@@ -1,7 +1,7 @@
-//! Labels, the selection ring and the placement marker: plain DOM above the
+//! Labels, the selection rings and the placement marker: plain DOM above the
 //! canvas, moved every frame by writing transforms directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use wasm_bindgen::JsCast;
 use web_sys::{Document, HtmlElement};
@@ -12,7 +12,8 @@ use super::labels::{
 };
 use super::math::{body_axes, hidden_by_earth, lla_to_ecef};
 use super::render::Placed;
-use super::{GlobeMarker, GlobeUnit};
+use super::routes::{MARK_HALF_PX, Mark, Routes};
+use super::{GlobeMarker, GlobeRoute, GlobeUnit};
 
 const LABEL_STYLE: &str = "position:absolute;left:0;top:0;pointer-events:none;will-change:transform;\
 font-family:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;\
@@ -21,6 +22,23 @@ const SUB_STYLE: &str = "display:block;color:#a9bdb5;font-size:10px";
 const RING_STYLE: &str = "position:absolute;left:0;top:0;width:38px;height:38px;margin:-19px 0 0 -19px;\
 border-radius:50%;border:1.5px solid rgb(var(--ac-400));box-shadow:0 0 0 4px rgb(var(--ac-400) / .15);\
 pointer-events:none;will-change:transform;display:none";
+const HOVER_STYLE: &str = "position:absolute;left:0;top:0;width:46px;height:46px;margin:-23px 0 0 -23px;\
+border-radius:50%;border:1.5px solid rgb(255 255 255 / .85);background:rgb(255 255 255 / .08);\
+pointer-events:none;will-change:transform;display:none";
+
+/// What is to be seen, and which units stand out from the rest.
+#[derive(Debug, Clone, Copy)]
+pub struct Shown<'a> {
+    pub units: &'a [GlobeUnit],
+    pub routes: &'a [GlobeRoute],
+    pub marker: Option<&'a GlobeMarker>,
+    pub selected: &'a [String],
+    pub hovered: Option<&'a str>,
+    /// The marks that stand out, by the ids of their points: the one under
+    /// the pointer, and the one picked.
+    pub marks: [Option<&'a str>; 2],
+    pub labels: bool,
+}
 
 fn el(doc: &Document, tag: &str, style: &str) -> Option<HtmlElement> {
     let e = doc.create_element(tag).ok()?.dyn_into::<HtmlElement>().ok()?;
@@ -36,6 +54,13 @@ fn place(e: &HtmlElement, x: f64, y: f64) {
 
 fn show(e: &HtmlElement, on: bool) {
     let _ = e.style().set_property("display", if on { "block" } else { "none" });
+}
+
+fn show_at(e: &HtmlElement, spot: Option<(f64, f64)>) {
+    show(e, spot.is_some());
+    if let Some((x, y)) = spot {
+        place(e, x, y);
+    }
 }
 
 struct Label {
@@ -54,11 +79,22 @@ struct Label {
     dirty: bool,
 }
 
+/// What a label is for.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Named {
+    Unit(String),
+    /// A mark on a route, by the numbers of both.
+    Mark(usize, usize),
+}
+
 pub struct Overlay {
     doc: Document,
     root: HtmlElement,
-    labels: BTreeMap<String, Label>,
-    ring: Option<HtmlElement>,
+    routes: Option<Routes>,
+    labels: BTreeMap<Named, Label>,
+    /// One for each selected unit on screen, kept for the next selection.
+    rings: Vec<HtmlElement>,
+    hover: Option<HtmlElement>,
     marker: Option<Marker>,
 }
 
@@ -72,21 +108,25 @@ struct Marker {
 impl Overlay {
     pub fn new(root: HtmlElement) -> Option<Self> {
         let doc = web_sys::window()?.document()?;
-        let ring = el(&doc, "div", RING_STYLE);
-        if let Some(r) = &ring {
-            let _ = root.append_child(r);
+        // First, so that everything else is above them.
+        let routes = Routes::new(doc.clone(), &root);
+        let hover = el(&doc, "div", HOVER_STYLE);
+        if let Some(h) = &hover {
+            let _ = root.append_child(h);
         }
         Some(Self {
             doc,
             root,
+            routes,
             labels: BTreeMap::new(),
-            ring,
+            rings: Vec::new(),
+            hover,
             marker: None,
         })
     }
 
-    fn label(&mut self, unit: &GlobeUnit) -> Option<&mut Label> {
-        if !self.labels.contains_key(&unit.id) {
+    fn label(&mut self, of: &Named, main: &str, sub: Option<&str>) -> Option<&Label> {
+        if !self.labels.contains_key(of) {
             let root = el(&self.doc, "div", LABEL_STYLE)?;
             let main = el(&self.doc, "span", "display:block")?;
             let sub = el(&self.doc, "span", SUB_STYLE)?;
@@ -94,7 +134,7 @@ impl Overlay {
             let _ = root.append_child(&sub);
             let _ = self.root.append_child(&root);
             self.labels.insert(
-                unit.id.clone(),
+                of.clone(),
                 Label {
                     root,
                     main,
@@ -109,9 +149,9 @@ impl Overlay {
                 },
             );
         }
-        let label = self.labels.get_mut(&unit.id)?;
-        let text = (unit.label.clone(), unit.sub.clone());
-        if label.text != text {
+        let label = self.labels.get_mut(of)?;
+        if label.text.0 != main || label.text.1.as_deref() != sub {
+            let text = (main.to_owned(), sub.map(str::to_owned));
             label.main.set_text_content(Some(&text.0));
             label.sub.set_text_content(text.1.as_deref());
             label.w_short = text_width(&text.0, 11.0);
@@ -124,16 +164,9 @@ impl Overlay {
         Some(label)
     }
 
-    /// Bring the overlay up to date with this frame.
-    pub fn sync(
-        &mut self,
-        pose: &Pose,
-        units: &[GlobeUnit],
-        placed: &[Placed],
-        selected: Option<&str>,
-        labels: bool,
-        marker: Option<&GlobeMarker>,
-    ) {
+    /// Bring the overlay up to date with this frame. Returns the marks on
+    /// routes that can be clicked, as the units are placed.
+    pub fn sync(&mut self, pose: &Pose, placed: &[Placed], shown: &Shown<'_>) -> Vec<Placed> {
         let at: BTreeMap<&str, (f64, f64)> =
             placed.iter().map(|p| (p.id.as_str(), (p.x, p.y))).collect();
 
@@ -141,39 +174,61 @@ impl Overlay {
             .iter()
             .map(|p| Rect::around(p.x, p.y, SYMBOL_HALF_PX))
             .collect();
-        obstacles.extend(self.sync_marker(pose, marker));
+        obstacles.extend(self.sync_marker(pose, shown.marker));
+        let marks = self.routes.as_mut().map(|r| r.sync(pose, shown.routes, shown.marks)).unwrap_or_default();
+        obstacles.extend(marks.iter().map(|m| Rect::around(m.x, m.y, MARK_HALF_PX)));
+        obstacles.extend(marks.iter().flat_map(|m| &m.line).map(|(x, y)| Rect::around(*x, *y, 0.5)));
 
-        // Who gets a label first: the selected unit, this viewer's own,
-        // those already showing (so labels do not flicker), then the rest.
-        let mut order: Vec<(u8, &GlobeUnit, (f64, f64))> = Vec::new();
-        for unit in units {
-            if self.label(unit).is_none() {
-                continue;
-            }
+        // Who gets a label first: the unit pointed at, those selected, this
+        // viewer's own, the marks on routes, the units already showing one
+        // (so labels do not flicker), then the rest. The first gets one even
+        // where there is no room, and so does a unit selected alone.
+        let alone = shown.selected.len() == 1;
+        let mut order: Vec<(u8, Named, (f64, f64))> = Vec::new();
+        let mut live: BTreeSet<Named> = BTreeSet::new();
+        // One without a label is named by another's.
+        for unit in shown.units.iter().filter(|unit| !unit.label.is_empty()) {
+            let name = Named::Unit(unit.id.clone());
+            let had_one = match self.label(&name, &unit.label, unit.sub.as_deref()) {
+                Some(label) => label.spot.is_some(),
+                None => continue,
+            };
+            live.insert(name.clone());
             let Some(&spot) = at.get(unit.id.as_str()) else {
                 continue;
             };
-            if !labels {
-                continue;
-            }
-            let shown = self.labels.get(&unit.id).is_some_and(|l| l.spot.is_some());
-            let rank = if Some(unit.id.as_str()) == selected {
+            let selected = shown.selected.contains(&unit.id);
+            let rank = if shown.hovered == Some(unit.id.as_str()) || (selected && alone) {
                 0
-            } else if unit.own {
+            } else if selected {
                 1
-            } else if shown {
+            } else if unit.own {
                 2
+            } else if had_one {
+                4
             } else {
-                3
+                5
             };
-            order.push((rank, unit, spot));
+            order.push((rank, name, spot));
+        }
+        for mark in &marks {
+            let (route, point) = mark.index;
+            let name = Named::Mark(route, point);
+            let text = shown.routes[route].points[point].mark.as_deref().unwrap_or_default();
+            if !text.is_empty() && self.label(&name, text, None).is_some() {
+                live.insert(name.clone());
+                order.push((3, name, (mark.x, mark.y)));
+            }
+        }
+        if !shown.labels {
+            order.clear();
         }
         order.sort_by_key(|(rank, _, _)| *rank);
 
         let wants: Vec<Want> = order
             .iter()
-            .filter_map(|(rank, unit, (x, y))| {
-                let l = self.labels.get(&unit.id)?;
+            .filter_map(|(rank, name, (x, y))| {
+                let l = self.labels.get(name)?;
                 Some(Want {
                     x: *x,
                     y: *y,
@@ -186,15 +241,15 @@ impl Overlay {
             })
             .collect();
         let puts = layout(&wants, &obstacles, pose.width, pose.height);
-        let mut put_of: BTreeMap<&str, (Put, f64, f64)> = BTreeMap::new();
-        for ((_, unit, (x, y)), put) in order.iter().zip(puts) {
+        let mut put_of: BTreeMap<&Named, (Put, f64, f64)> = BTreeMap::new();
+        for ((_, name, (x, y)), put) in order.iter().zip(puts) {
             if let Some(put) = put {
-                put_of.insert(unit.id.as_str(), (put, *x, *y));
+                put_of.insert(name, (put, *x, *y));
             }
         }
 
-        for (id, label) in &mut self.labels {
-            let Some(&(put, x, y)) = put_of.get(id.as_str()) else {
+        for (name, label) in &mut self.labels {
+            let Some(&(put, x, y)) = put_of.get(name) else {
                 label.spot = None;
                 show(&label.root, false);
                 continue;
@@ -229,24 +284,37 @@ impl Overlay {
             label.spot = Some(put.spot);
         }
 
-        let live: std::collections::BTreeSet<&str> = units.iter().map(|u| u.id.as_str()).collect();
-        self.labels.retain(|id, l| {
-            let keep = live.contains(id.as_str());
+        self.labels.retain(|name, l| {
+            let keep = live.contains(name);
             if !keep {
                 l.root.remove();
             }
             keep
         });
 
-        if let Some(ring) = &self.ring {
-            match selected.and_then(|s| at.get(s)) {
-                Some(&(x, y)) => {
-                    show(ring, true);
-                    place(ring, x, y);
-                }
-                None => show(ring, false),
-            }
+        let spots: Vec<(f64, f64)> =
+            shown.selected.iter().filter_map(|id| at.get(id.as_str()).copied()).collect();
+        while self.rings.len() < spots.len() {
+            let Some(ring) = el(&self.doc, "div", RING_STYLE) else {
+                break;
+            };
+            let _ = self.root.append_child(&ring);
+            self.rings.push(ring);
         }
+        for (i, ring) in self.rings.iter().enumerate() {
+            show_at(ring, spots.get(i).copied());
+        }
+        if let Some(ring) = &self.hover {
+            show_at(ring, shown.hovered.and_then(|id| at.get(id).copied()));
+        }
+        let placed = |mark: Mark| {
+            Some(Placed {
+                id: mark.id?,
+                x: mark.x,
+                y: mark.y,
+            })
+        };
+        marks.into_iter().filter_map(placed).collect()
     }
 
     /// Returns what the marker covers, for keeping labels off it.
