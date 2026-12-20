@@ -9,6 +9,10 @@
 //! clear of each other or left out. Changes to the camera's signals fly
 //! there; dragging and the wheel follow at once.
 //!
+//! It is drawn again only when something it shows has changed. It is often
+//! open beside a simulator that wants all of the graphics card, and
+//! everything translucent over it has to be redone with it.
+//!
 //! The base map is Natural Earth 1:50m (public domain), see `data/`.
 
 mod basemap;
@@ -21,7 +25,7 @@ mod overlay;
 mod render;
 mod routes;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +36,7 @@ use wasm_bindgen::prelude::Closure;
 
 use camera::Pose;
 use flight::{Motion, View};
-use render::{Placed, Renderer, parse_channels};
+use render::{Accent, Placed, Renderer, parse_channels};
 pub use routes::{GlobeRoute, RoutePoint};
 
 /// A point on the WGS-84 ellipsoid, degrees.
@@ -525,6 +529,27 @@ fn globe_view(p: Props) -> impl IntoView {
         on_cleanup(move || stop.store(true, Ordering::Relaxed));
     }
 
+    let changed = Rc::new(Cell::new(true));
+    {
+        let changed = changed.clone();
+        Effect::new(move |before: Option<Contents>| {
+            let now = Contents {
+                units: units.get(),
+                selected: selected.get(),
+                hovered: hovered.get(),
+                layers: layers.get(),
+                marker: marker.get(),
+                routes: routes.get(),
+                picked_mark: picked_mark.get(),
+            };
+            // The same again is sent many times a second.
+            if before.as_ref() != Some(&now) {
+                changed.set(true);
+            }
+            now
+        });
+    }
+
     {
         let drawn = drawn.clone();
         let motion = motion.clone();
@@ -552,6 +577,7 @@ fn globe_view(p: Props) -> impl IntoView {
                     picked_mark,
                     failed,
                 },
+                changed.clone(),
                 stop.clone(),
                 drawn.clone(),
                 hover.clone(),
@@ -865,6 +891,30 @@ fn globe_view(p: Props) -> impl IntoView {
     }
 }
 
+/// What is on the globe, apart from how it is looked at.
+#[derive(PartialEq)]
+struct Contents {
+    units: Vec<GlobeUnit>,
+    selected: Vec<String>,
+    hovered: Option<String>,
+    layers: GlobeLayers,
+    marker: Option<GlobeMarker>,
+    routes: Vec<GlobeRoute>,
+    picked_mark: Option<String>,
+}
+
+/// How the globe was last drawn: with the same again and nothing on it
+/// changed, the picture would be the same too.
+#[derive(PartialEq)]
+struct Look {
+    view: View,
+    pixels: (u32, u32),
+    dpr: f64,
+    accent: Accent,
+    /// The mark under the pointer, which is drawn larger.
+    over: Option<String>,
+}
+
 /// What each frame reads.
 #[derive(Clone, Copy)]
 struct Frame {
@@ -914,11 +964,13 @@ fn request(tick: &Tick) {
     }
 }
 
-/// Start drawing; stops itself once `stop` is set.
+/// Start drawing; stops itself once `stop` is set. `changed` is set by
+/// whoever changes what is on the globe.
 fn run(
     canvas: web_sys::HtmlCanvasElement,
     layer: web_sys::HtmlElement,
     frame: Frame,
+    changed: Rc<Cell<bool>>,
     stop: Arc<AtomicBool>,
     drawn: Rc<RefCell<Drawn>>,
     hover: Rc<RefCell<Hover>>,
@@ -937,6 +989,7 @@ fn run(
     let tick: Tick = Rc::default();
     let again = tick.clone();
     let mut n: u32 = 0;
+    let mut last: Option<Look> = None;
     *tick.borrow_mut() = Some(Closure::new(move |now_ms: f64| {
         if stop.load(Ordering::Relaxed) {
             again.borrow_mut().take();
@@ -960,6 +1013,22 @@ fn run(
                 .camera
                 .view()
                 .map(|goal| motion.borrow_mut().advance(goal, now_ms, GlobeCamera::MAX_RANGE_M));
+            let over = hover.borrow().under.mark.clone();
+            let look = shown.map(|view| Look {
+                view,
+                pixels: (pw, ph),
+                dpr,
+                accent: renderer.accent,
+                over: over.clone(),
+            });
+            if look.is_some() && look == last && !changed.get() {
+                // The pointer moves even when nothing else does.
+                follow_pointer(&hover, &drawn.borrow(), frame.on_hover);
+                request(&again);
+                return;
+            }
+            changed.set(false);
+            last = look;
             let pose = shown.map(|v| Pose::new(v.target, v.range_m, v.heading_deg, v.tilt_deg, cw, ch));
             let (Some(pose), Some(layers), Some(sel), Some(hovered), Some(mk), Some(picked)) = (
                 pose,
@@ -972,7 +1041,6 @@ fn run(
                 again.borrow_mut().take();
                 return;
             };
-            let over = hover.borrow().under.mark.clone();
             let done = frame.units.try_with_untracked(|units| {
                 let spots = renderer.frame(&pose, pw as i32, ph as i32, dpr, units, layers);
                 let marks = frame.routes.try_with_untracked(|routes| {
