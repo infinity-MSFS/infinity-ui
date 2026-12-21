@@ -1,29 +1,40 @@
-//! A 3D globe: a line-art base map drawn in the accent colour, with units
-//! placed and oriented in 3D from latitude, longitude, altitude, heading,
-//! pitch and roll.
+//! A 3D globe, or a flat map: a line-art base map drawn in the accent
+//! colour, with units placed and oriented in 3D from latitude, longitude,
+//! altitude, heading, pitch and roll.
 //!
-//! WebGL 1. The Earth is ray-cast per pixel against the WGS-84 ellipsoid
-//! and shaded from a land mask; coastlines and the graticule are lines on
-//! it; units are small meshes. Everything is placed relative to the eye in
-//! f64 so close views stay steady. Labels are DOM above the canvas, placed
-//! clear of each other or left out. Changes to the camera's signals fly
-//! there; dragging and the wheel follow at once.
+//! WebGL 1. On the globe the Earth is ray-cast per pixel against the WGS-84
+//! ellipsoid; the flat map is Web Mercator seen straight down. Both are
+//! shaded from a land mask and, closer in, from textures drawn for the part
+//! of the world in view: land in detail, a street map and relief, each
+//! fetched in tiles from `GlobeSources`. Coastlines, borders, rivers and the
+//! graticule are lines on it; units are small meshes. Everything is placed
+//! relative to the eye in f64 so close views stay steady. Labels are DOM
+//! above the canvas, placed clear of each other or left out; areas, symbols
+//! and routes are SVG. Changes to the camera's signals fly there; dragging
+//! and the wheel follow at once.
 //!
 //! It is drawn again only when something it shows has changed. It is often
 //! open beside a simulator that wants all of the graphics card, and
 //! everything translucent over it has to be redone with it.
 //!
-//! The base map is Natural Earth 1:50m (public domain), see `data/`.
+//! The built-in base map is Natural Earth 1:50m (public domain), see
+//! `data/`.
 
 mod basemap;
+mod basetile;
 mod camera;
+mod charts;
 mod flight;
 mod gl;
+mod grid;
 mod labels;
+mod maps;
 mod math;
 mod overlay;
 mod render;
 mod routes;
+mod tiles;
+mod window;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,6 +47,7 @@ use wasm_bindgen::prelude::Closure;
 
 use camera::Pose;
 use flight::{Motion, View};
+use grid::GridLine;
 use render::{Accent, Placed, Renderer, parse_channels};
 pub use routes::{GlobeRoute, RoutePoint};
 
@@ -152,10 +164,26 @@ pub struct GlobePick {
 pub struct GlobeLayers {
     pub coastlines: bool,
     pub land: bool,
+    /// Meridians and parallels, labelled at the edges.
     pub graticule: bool,
     pub labels: bool,
     /// A line from each airborne unit down to the ground.
     pub drop_lines: bool,
+    /// Between countries. Like rivers and places, only closer in than a few
+    /// thousand kilometres, and only with a base map in `GlobeSources`.
+    pub borders: bool,
+    /// More of them the closer in.
+    pub rivers: bool,
+    /// Names of cities and towns, more of them the closer in.
+    pub places: bool,
+    /// Hills shaded from terrain heights.
+    pub relief: bool,
+    /// The street map under everything.
+    pub street: bool,
+    /// The street map darkened to suit the rest.
+    pub street_dark: bool,
+    /// How much of the street map shows, percent.
+    pub street_opacity: u8,
 }
 
 impl Default for GlobeLayers {
@@ -166,7 +194,102 @@ impl Default for GlobeLayers {
             graticule: true,
             labels: true,
             drop_lines: true,
+            borders: true,
+            rivers: false,
+            places: true,
+            relief: false,
+            street: false,
+            street_dark: true,
+            street_opacity: 70,
         }
+    }
+}
+
+/// A source of map tiles as images, `{z}`, `{x}` and `{y}` in its
+/// template.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GlobeRaster {
+    pub template: String,
+    pub max_zoom: u8,
+    /// Shown in the corner while its tiles are.
+    pub attribution: String,
+    pub link: Option<String>,
+}
+
+/// Where the map's detail comes from. Without any, the globe has its
+/// built-in coastline and land.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GlobeSources {
+    /// Base-map tiles, 10° square: `{base}{tx}/{ty}`, as `basetile` reads
+    /// them.
+    pub base: Option<String>,
+    /// For `GlobeLayers::street`.
+    pub street: Option<GlobeRaster>,
+    /// Terrarium-encoded heights, for `GlobeLayers::relief`.
+    pub terrain: Option<GlobeRaster>,
+}
+
+/// An area outlined on the map and lightly filled, e.g. airspace.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlobeShape {
+    pub id: String,
+    /// Its boundary; the last point joins the first.
+    pub points: Vec<GeoPoint>,
+    /// CSS colour.
+    pub color: String,
+    pub dashed: bool,
+    /// Shown at its middle where there is room.
+    pub label: String,
+    pub sub: Option<String>,
+}
+
+/// What a [`GlobeSymbol`] is drawn as: the usual chart symbols for radio
+/// aids to navigation, or a dot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, PartialOrd, Ord)]
+pub enum Glyph {
+    #[default]
+    Dot,
+    Vor,
+    VorDme,
+    Vortac,
+    Tacan,
+    Dme,
+    Ndb,
+}
+
+/// A fixed point with a small symbol, e.g. a navaid.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GlobeSymbol {
+    pub id: String,
+    pub at: GeoPoint,
+    pub glyph: Glyph,
+    /// CSS colour.
+    pub color: String,
+    pub label: String,
+    pub sub: Option<String>,
+}
+
+/// What the globe tells about the view, for readouts beside it.
+#[derive(Debug, Clone, Copy)]
+pub struct GlobeReadout {
+    /// The point on the Earth under the pointer.
+    pub pointer: RwSignal<Option<GeoPoint>>,
+    /// Ground metres a CSS pixel spans in the middle of the view.
+    pub metres_per_px: RwSignal<f64>,
+}
+
+impl GlobeReadout {
+    pub fn new() -> Self {
+        Self {
+            pointer: RwSignal::new(None),
+            metres_per_px: RwSignal::new(0.0),
+        }
+    }
+}
+
+impl Default for GlobeReadout {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -184,7 +307,10 @@ pub struct GlobeCamera {
     /// Which way is up on the screen, clockwise from north.
     pub heading_deg: RwSignal<f64>,
     /// 0 looks straight down; up to about 80 looks toward the horizon.
+    /// The flat map is always seen straight down.
     pub tilt_deg: RwSignal<f64>,
+    /// A flat map instead of the globe.
+    pub flat: RwSignal<bool>,
 }
 
 impl GlobeCamera {
@@ -201,7 +327,13 @@ impl GlobeCamera {
             range_m: RwSignal::new(range_m),
             heading_deg: RwSignal::new(0.0),
             tilt_deg: RwSignal::new(0.0),
+            flat: RwSignal::new(false),
         }
+    }
+
+    /// Between the globe and the flat map.
+    pub fn toggle_flat(&self) {
+        self.flat.update(|f| *f = !*f);
     }
 
     pub fn zoom(&self, factor: f64) {
@@ -266,8 +398,9 @@ impl Default for GlobeCamera {
 /// The globe. Fills its container; put it in a sized, positioned element.
 ///
 /// - Middle-drag, or left-drag with Space held, turns the globe. So does a
-///   plain left-drag unless `boxing`, when it draws a box and calls `on_box`
-///   with the units inside.
+///   plain left-drag unless `measuring`, when it measures the distance and
+///   bearing between two points until Escape, or `boxing`, when it draws a
+///   box and calls `on_box` with the units inside.
 /// - The wheel zooms; right- or ctrl-drag turns the heading and tilts.
 /// - A click calls `on_click` and a right-click `on_context`, on a unit, the
 ///   Earth or neither, unless the pointer dragged.
@@ -304,6 +437,22 @@ pub fn Globe(
     /// Show a crosshair cursor, e.g. while placing.
     #[prop(into, optional)]
     crosshair: Signal<bool>,
+    #[prop(into, optional)] sources: Signal<GlobeSources>,
+    /// Areas, e.g. airspace.
+    #[prop(into, optional)]
+    shapes: Signal<Vec<GlobeShape>>,
+    /// Points, e.g. navaids.
+    #[prop(into, optional)]
+    symbols: Signal<Vec<GlobeSymbol>>,
+    /// A left-drag measures.
+    #[prop(into, optional)]
+    measuring: Signal<bool>,
+    #[prop(optional)] readout: Option<GlobeReadout>,
+    /// How far in from its left, top, right and bottom edges the globe is
+    /// covered by something else, CSS pixels: its edge labels and the
+    /// attribution keep inside.
+    #[prop(into, optional)]
+    insets: Signal<[f64; 4]>,
     #[prop(into, optional)] class: String,
 ) -> impl IntoView {
     globe_view(Props {
@@ -323,6 +472,12 @@ pub fn Globe(
         routes,
         picked_mark,
         crosshair,
+        sources,
+        shapes,
+        symbols,
+        measuring,
+        readout,
+        insets,
         class,
     })
 }
@@ -344,6 +499,12 @@ struct Props {
     routes: Signal<Vec<GlobeRoute>>,
     picked_mark: Signal<Option<String>>,
     crosshair: Signal<bool>,
+    sources: Signal<GlobeSources>,
+    shapes: Signal<Vec<GlobeShape>>,
+    symbols: Signal<Vec<GlobeSymbol>>,
+    measuring: Signal<bool>,
+    readout: Option<GlobeReadout>,
+    insets: Signal<[f64; 4]>,
     class: String,
 }
 
@@ -356,6 +517,8 @@ struct Drag {
     start: (f64, f64),
     last: (f64, f64),
     moved: bool,
+    /// Where on the Earth it started.
+    from: Option<GeoPoint>,
 }
 
 /// What moving a held pointer does.
@@ -365,6 +528,7 @@ enum Does {
     /// Turn heading and tilt.
     Orbit,
     Box,
+    Measure,
 }
 
 /// Where everything that can be pointed at was last drawn.
@@ -464,21 +628,46 @@ fn take_over(motion: &RefCell<Motion>, camera: GlobeCamera) {
     }
 }
 
+fn pose_for(v: View, flat: bool, width: f64, height: f64) -> Pose {
+    if flat {
+        Pose::flat(v.target, v.range_m, v.heading_deg, width, height)
+    } else {
+        Pose::new(v.target, v.range_m, v.heading_deg, v.tilt_deg, width, height)
+    }
+}
+
 fn pose_of(camera: GlobeCamera, width: f64, height: f64) -> Option<Pose> {
-    Some(Pose::new(
-        camera.target.try_get_untracked()?,
-        camera.range_m.try_get_untracked()?,
-        camera.heading_deg.try_get_untracked()?,
-        camera.tilt_deg.try_get_untracked()?,
-        width,
-        height,
-    ))
+    Some(pose_for(camera.view()?, camera.flat.try_get_untracked()?, width, height))
 }
 
 fn clamp_point(mut g: GeoPoint) -> GeoPoint {
     g.lat_deg = g.lat_deg.clamp(-89.0, 89.0);
     g.lon_deg = math::wrap_deg(g.lon_deg);
     g
+}
+
+/// The flat map, moved by the difference between two points under the
+/// pointer, at its scale: the range follows the latitude, so that the map
+/// does not grow or shrink as it is dragged north or south.
+fn flat_moved(t: GeoPoint, range_m: f64, from: GeoPoint, to: GeoPoint) -> (GeoPoint, f64) {
+    let y = |lat_deg: f64| math::mercator_y(lat_deg.to_radians());
+    let max = math::mercator_y(math::MERCATOR_MAX_LAT_DEG.to_radians());
+    let ty = (y(t.lat_deg) + y(from.lat_deg) - y(to.lat_deg)).clamp(-max, max);
+    let lat_deg = math::mercator_lat(ty).to_degrees();
+    let lon_deg = math::wrap_deg(t.lon_deg + math::wrap_deg(from.lon_deg - to.lon_deg));
+    let k = lat_deg.to_radians().cos() / t.lat_deg.to_radians().cos().max(1e-6);
+    (GeoPoint { lat_deg, lon_deg }, range_m * k)
+}
+
+/// The flat map zoomed by `factor` about a point, which stays put.
+fn flat_zoomed(t: GeoPoint, about: GeoPoint, factor: f64) -> GeoPoint {
+    let y = |lat_deg: f64| math::mercator_y(lat_deg.to_radians());
+    let max = math::mercator_y(math::MERCATOR_MAX_LAT_DEG.to_radians());
+    let ty = (y(about.lat_deg) + (y(t.lat_deg) - y(about.lat_deg)) * factor).clamp(-max, max);
+    GeoPoint {
+        lat_deg: math::mercator_lat(ty).to_degrees(),
+        lon_deg: math::wrap_deg(about.lon_deg + math::wrap_deg(t.lon_deg - about.lon_deg) * factor),
+    }
 }
 
 fn globe_view(p: Props) -> impl IntoView {
@@ -499,6 +688,12 @@ fn globe_view(p: Props) -> impl IntoView {
         routes,
         picked_mark,
         crosshair,
+        sources,
+        shapes,
+        symbols,
+        measuring,
+        readout,
+        insets,
         class,
     } = p;
     let over_mark = RwSignal::new(false);
@@ -523,6 +718,15 @@ fn globe_view(p: Props) -> impl IntoView {
     // The box being drawn, as two corners.
     let corners = RwSignal::new(None::<((f64, f64), (f64, f64))>);
     let space = RwSignal::new(false);
+    // The two ends of what is being measured.
+    let measured = RwSignal::new(None::<(GeoPoint, GeoPoint)>);
+    // As last drawn, which a flight may have left behind the camera.
+    let shown_pose: Rc<Cell<Option<Pose>>> = Rc::default();
+    Effect::new(move |_| {
+        if !measuring.get() {
+            measured.set(None);
+        }
+    });
 
     {
         let stop = stop.clone();
@@ -541,6 +745,11 @@ fn globe_view(p: Props) -> impl IntoView {
                 marker: marker.get(),
                 routes: routes.get(),
                 picked_mark: picked_mark.get(),
+                sources: sources.get(),
+                shapes: shapes.get(),
+                symbols: symbols.get(),
+                measured: measured.get(),
+                insets: insets.get(),
             };
             // The same again is sent many times a second.
             if before.as_ref() != Some(&now) {
@@ -554,6 +763,7 @@ fn globe_view(p: Props) -> impl IntoView {
         let drawn = drawn.clone();
         let motion = motion.clone();
         let hover = hover.clone();
+        let shown_pose = shown_pose.clone();
         Effect::new(move |started: Option<bool>| {
             if started == Some(true) {
                 return true;
@@ -575,13 +785,22 @@ fn globe_view(p: Props) -> impl IntoView {
                     marker,
                     routes,
                     picked_mark,
+                    sources,
+                    shapes,
+                    symbols,
+                    measured,
+                    readout,
+                    insets,
                     failed,
                 },
-                changed.clone(),
-                stop.clone(),
-                drawn.clone(),
-                hover.clone(),
-                motion.clone(),
+                Shared {
+                    changed: changed.clone(),
+                    stop: stop.clone(),
+                    drawn: drawn.clone(),
+                    hover: hover.clone(),
+                    motion: motion.clone(),
+                    pose: shown_pose.clone(),
+                },
             );
             true
         });
@@ -594,6 +813,9 @@ fn globe_view(p: Props) -> impl IntoView {
         if ev.key() == " " && over.get_untracked() && !is_typing(&ev) {
             ev.prevent_default();
             space.set(true);
+        }
+        if ev.key() == "Escape" && !is_typing(&ev) && measured.get_untracked().is_some() {
+            measured.set(None);
         }
     });
     let released = window_event_listener(leptos::ev::keyup, move |ev| {
@@ -620,17 +842,29 @@ fn globe_view(p: Props) -> impl IntoView {
         ))
     };
 
+    // Where on the Earth a pixel is, as last drawn.
+    let geo_at = {
+        let shown_pose = shown_pose.clone();
+        move |x: f64, y: f64, w: f64, h: f64| match shown_pose.get() {
+            Some(pose) if pose.width == w.max(1.0) && pose.height == h.max(1.0) => pose.pick(x, y),
+            _ => pose_of(camera, w, h).and_then(|pose| pose.pick(x, y)),
+        }
+    };
+
     let down = {
         let drag = drag.clone();
         let motion = motion.clone();
+        let geo_at = geo_at.clone();
         move |ev: web_sys::PointerEvent| {
-            let Some((x, y, _, _)) = local(&ev) else { return };
+            let Some((x, y, w, h)) = local(&ev) else { return };
             let button = ev.button();
+            let from = (button == 0 && measuring.get_untracked()).then(|| geo_at(x, y, w, h)).flatten();
             let does = match button {
                 1 => Does::Pan,
                 2 => Does::Orbit,
                 0 if space.get_untracked() => Does::Pan,
                 0 if ev.ctrl_key() => Does::Orbit,
+                0 if from.is_some() => Does::Measure,
                 0 if boxing.get_untracked() => Does::Box,
                 0 => Does::Pan,
                 _ => return,
@@ -639,7 +873,7 @@ fn globe_view(p: Props) -> impl IntoView {
             if drag.borrow().is_some() {
                 return;
             }
-            if does != Does::Box {
+            if !matches!(does, Does::Box | Does::Measure) {
                 take_over(&motion, camera);
             }
             if let Some(el) = root.get_untracked() {
@@ -652,6 +886,7 @@ fn globe_view(p: Props) -> impl IntoView {
                 start: (x, y),
                 last: (x, y),
                 moved: false,
+                from,
             });
         }
     };
@@ -660,6 +895,7 @@ fn globe_view(p: Props) -> impl IntoView {
         let drag = drag.clone();
         let motion = motion.clone();
         let hover = hover.clone();
+        let geo_at = geo_at.clone();
         move |ev: web_sys::PointerEvent| {
             let Some((x, y, w, h)) = local(&ev) else { return };
             hover.borrow_mut().at = drag.borrow().is_none_or(|d| !d.moved).then_some((x, y));
@@ -679,18 +915,32 @@ fn globe_view(p: Props) -> impl IntoView {
                 corners.set(Some((d.start, (x, y))));
                 return;
             }
+            if d.does == Does::Measure {
+                if let (Some(from), Some(to)) = (d.from, geo_at(x, y, w, h)) {
+                    measured.set(Some((from, to)));
+                }
+                return;
+            }
             take_over(&motion, camera);
             let (dx, dy) = (x - d.last.0, y - d.last.1);
             let last = d.last;
             d.last = (x, y);
+            let flat = camera.flat.get_untracked();
             if d.does == Does::Orbit {
                 camera.heading_deg.update(|v| *v = (*v - dx * 0.25).rem_euclid(360.0));
-                camera.tilt_deg.update(|v| *v = (*v - dy * 0.25).clamp(0.0, 80.0));
+                if !flat {
+                    camera.tilt_deg.update(|v| *v = (*v - dy * 0.25).clamp(0.0, 80.0));
+                }
                 return;
             }
             let Some(pose) = pose_of(camera, w, h) else { return };
-            // Keep the grabbed point under the cursor.
-            if let (Some(g0), Some(g1)) = (pose.pick(last.0, last.1), pose.pick(x, y)) {
+            let picks = (pose.pick(last.0, last.1), pose.pick(x, y));
+            if let (true, (Some(g0), Some(g1))) = (flat, picks) {
+                let (t, r) = flat_moved(camera.target.get_untracked(), camera.range_m.get_untracked(), g0, g1);
+                camera.target.set(t);
+                camera.range_m.set(r.clamp(GlobeCamera::MIN_RANGE_M, GlobeCamera::MAX_RANGE_M));
+            } else if let (Some(g0), Some(g1)) = picks {
+                // Keep the grabbed point under the cursor.
                 let dlon = math::wrap_deg(g0.lon_deg - g1.lon_deg);
                 camera.target.update(|t| {
                     *t = clamp_point(GeoPoint {
@@ -718,6 +968,7 @@ fn globe_view(p: Props) -> impl IntoView {
     let up = {
         let drag = drag.clone();
         let drawn = drawn.clone();
+        let geo_at = geo_at.clone();
         move |ev: web_sys::PointerEvent| {
             if drag.borrow().is_none_or(|d| d.button != ev.button()) {
                 return;
@@ -729,6 +980,10 @@ fn globe_view(p: Props) -> impl IntoView {
             dragging.set(None);
             corners.set(None);
             let Some((x, y, w, h)) = local(&ev) else { return };
+            if d.does == Does::Measure && !d.moved {
+                // A click, not a measurement.
+                measured.set(None);
+            }
             if d.moved {
                 if let (Does::Box, Some(cb)) = (d.does, on_box) {
                     let units = within(&drawn.borrow().units, d.start, (x, y));
@@ -750,7 +1005,7 @@ fn globe_view(p: Props) -> impl IntoView {
             cb.run(GlobeClick {
                 unit,
                 mark,
-                at: pose_of(camera, w, h).and_then(|pose| pose.pick(x, y)),
+                at: geo_at(x, y, w, h),
                 x,
                 y,
                 shift: ev.shift_key(),
@@ -780,6 +1035,9 @@ fn globe_view(p: Props) -> impl IntoView {
         move |_: web_sys::PointerEvent| {
             over.set(false);
             hover.borrow_mut().at = None;
+            if let Some(r) = readout {
+                r.pointer.set(None);
+            }
             // At once, so that what the pointer went on to has the last word.
             follow_pointer(&hover, &Drawn::default(), on_hover);
         }
@@ -808,7 +1066,19 @@ fn globe_view(p: Props) -> impl IntoView {
         let next = (range * factor).clamp(GlobeCamera::MIN_RANGE_M, GlobeCamera::MAX_RANGE_M);
         let applied = next / range;
         // Zoom toward the point under the cursor.
-        if let Some(g) = pose_of(camera, w, h).and_then(|p| p.pick(x, y)) {
+        let Some(pose) = pose_of(camera, w, h) else { return };
+        let under = pose.pick(x, y);
+        if let (true, Some(g)) = (pose.is_flat(), under) {
+            // The map's own scale goes with the range over the cosine of
+            // the latitude in the middle, which moves.
+            let t = camera.target.get_untracked();
+            let to = flat_zoomed(t, g, applied);
+            let k = to.lat_deg.to_radians().cos() / t.lat_deg.to_radians().cos().max(1e-6);
+            camera.target.set(to);
+            camera.range_m.set((next * k).clamp(GlobeCamera::MIN_RANGE_M, GlobeCamera::MAX_RANGE_M));
+            return;
+        }
+        if let Some(g) = under {
             camera.target.update(|t| {
                 let dlon = math::wrap_deg(t.lon_deg - g.lon_deg);
                 *t = clamp_point(GeoPoint {
@@ -823,8 +1093,9 @@ fn globe_view(p: Props) -> impl IntoView {
     let cursor = move || {
         match dragging.get() {
             Some(Does::Pan | Does::Orbit) => "grabbing",
-            Some(Does::Box) => "crosshair",
+            Some(Does::Box | Does::Measure) => "crosshair",
             None if space.get() => "grab",
+            None if measuring.get() => "crosshair",
             None if crosshair.get() => "crosshair",
             None if over_mark.get() || hovered.with(Option::is_some) => "pointer",
             None if boxing.get() => "default",
@@ -877,6 +1148,44 @@ fn globe_view(p: Props) -> impl IntoView {
                     })
             }}
             {move || {
+                let sources = sources.get();
+                let layers = layers.get();
+                let shown = [(layers.street, sources.street), (layers.relief, sources.terrain)];
+                let credits: Vec<GlobeRaster> = shown.into_iter().filter(|(on, _)| *on).filter_map(|(_, r)| r).collect();
+                let [_, _, right, bottom] = insets.get();
+                let style = format!("right:{}px;bottom:{}px;", right + 6.0, bottom + 4.0);
+                (!credits.is_empty())
+                    .then(|| {
+                        view! {
+                            <div
+                                class="pointer-events-auto absolute flex max-w-[60%] flex-wrap justify-end gap-x-2 rounded bg-black/55 px-1.5 py-0.5 text-[10px] leading-4 text-white/75"
+                                style=style
+                                on:pointerdown=|ev: web_sys::PointerEvent| ev.stop_propagation()
+                            >
+                                {credits
+                                    .into_iter()
+                                    .map(|c| match c.link {
+                                        Some(href) => {
+                                            view! {
+                                                <a
+                                                    class="underline decoration-white/30 hover:text-white"
+                                                    href=href
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                >
+                                                    {c.attribution}
+                                                </a>
+                                            }
+                                                .into_any()
+                                        }
+                                        None => view! { <span>{c.attribution}</span> }.into_any(),
+                                    })
+                                    .collect_view()}
+                            </div>
+                        }
+                    })
+            }}
+            {move || {
                 failed
                     .get()
                     .map(|e| {
@@ -901,6 +1210,11 @@ struct Contents {
     marker: Option<GlobeMarker>,
     routes: Vec<GlobeRoute>,
     picked_mark: Option<String>,
+    sources: GlobeSources,
+    shapes: Vec<GlobeShape>,
+    symbols: Vec<GlobeSymbol>,
+    measured: Option<(GeoPoint, GeoPoint)>,
+    insets: [f64; 4],
 }
 
 /// How the globe was last drawn: with the same again and nothing on it
@@ -908,6 +1222,7 @@ struct Contents {
 #[derive(PartialEq)]
 struct Look {
     view: View,
+    flat: bool,
     pixels: (u32, u32),
     dpr: f64,
     accent: Accent,
@@ -927,8 +1242,26 @@ struct Frame {
     marker: Signal<Option<GlobeMarker>>,
     routes: Signal<Vec<GlobeRoute>>,
     picked_mark: Signal<Option<String>>,
+    sources: Signal<GlobeSources>,
+    shapes: Signal<Vec<GlobeShape>>,
+    symbols: Signal<Vec<GlobeSymbol>>,
+    measured: RwSignal<Option<(GeoPoint, GeoPoint)>>,
+    readout: Option<GlobeReadout>,
+    insets: Signal<[f64; 4]>,
     /// Set if the globe cannot be drawn.
     failed: RwSignal<Option<String>>,
+}
+
+/// What the frame shares with the handlers around it.
+struct Shared {
+    /// Set by whoever changes what is on the globe.
+    changed: Rc<Cell<bool>>,
+    stop: Arc<AtomicBool>,
+    drawn: Rc<RefCell<Drawn>>,
+    hover: Rc<RefCell<Hover>>,
+    motion: Rc<RefCell<Motion>>,
+    /// The view as last drawn.
+    pose: Rc<Cell<Option<Pose>>>,
 }
 
 fn read_accent(r: &mut Renderer) {
@@ -956,6 +1289,67 @@ fn read_accent(r: &mut Renderer) {
     }
 }
 
+/// Meridians and parallels for a view, and how far apart they are.
+fn grid_for(pose: &Pose) -> (Vec<GridLine>, f64) {
+    let e = window::Extent::of(pose);
+    let (south, north, mut west, mut east) = if e == window::Extent::WORLD && !pose.is_flat() {
+        (-90.0, 90.0, -180.0, 180.0)
+    } else {
+        (
+            math::tile_lat(e.v_max).to_degrees(),
+            math::tile_lat(e.v_min).to_degrees(),
+            e.u_min * 360.0 - 180.0,
+            e.u_max * 360.0 - 180.0,
+        )
+    };
+    if east - west >= 360.0 {
+        // Once round, without 180° twice.
+        west = pose.target.lon_deg - 180.0;
+        east = west + 359.999_999;
+    }
+    let across = (east - west) * ((south + north) / 2.0).to_radians().cos().max(0.1);
+    let step = grid::spacing((north - south).min(across));
+    (grid::lines(south, north, west, east, step), step)
+}
+
+/// Which places are named at a range: the larger, the further out.
+fn place_rank(range_m: f64) -> u8 {
+    match range_m {
+        r if r < 80_000.0 => u8::MAX,
+        r if r < 250_000.0 => 9,
+        r if r < 700_000.0 => 7,
+        r if r < 1_500_000.0 => 5,
+        _ => 3,
+    }
+}
+
+/// The places to name, most important first.
+fn places_for(maps: &maps::Maps, range_m: f64) -> Vec<basetile::Place> {
+    let most = place_rank(range_m);
+    let mut out: Vec<basetile::Place> = maps
+        .bases_in_view()
+        .flat_map(|(_, tile)| tile.places.iter())
+        .filter(|p| p.rank <= most)
+        .cloned()
+        .collect();
+    out.sort_by_key(|p| (p.rank, !p.capital));
+    out
+}
+
+/// Tell the readout what is under the pointer and the scale, if either
+/// changed.
+fn report(readout: Option<GlobeReadout>, pose: &Pose, at: Option<(f64, f64)>) {
+    let Some(r) = readout else { return };
+    let under = at.and_then(|(x, y)| pose.pick(x, y));
+    if r.pointer.try_get_untracked() != Some(under) {
+        r.pointer.set(under);
+    }
+    let scale = pose.ground_per_px();
+    if r.metres_per_px.try_get_untracked().is_some_and(|s| (s / scale - 1.0).abs() > 1e-3) {
+        r.metres_per_px.set(scale);
+    }
+}
+
 type Tick = Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>>;
 
 fn request(tick: &Tick) {
@@ -964,18 +1358,16 @@ fn request(tick: &Tick) {
     }
 }
 
-/// Start drawing; stops itself once `stop` is set. `changed` is set by
-/// whoever changes what is on the globe.
-fn run(
-    canvas: web_sys::HtmlCanvasElement,
-    layer: web_sys::HtmlElement,
-    frame: Frame,
-    changed: Rc<Cell<bool>>,
-    stop: Arc<AtomicBool>,
-    drawn: Rc<RefCell<Drawn>>,
-    hover: Rc<RefCell<Hover>>,
-    motion: Rc<RefCell<Motion>>,
-) {
+/// Start drawing; stops itself once `stop` is set.
+fn run(canvas: web_sys::HtmlCanvasElement, layer: web_sys::HtmlElement, frame: Frame, shared: Shared) {
+    let Shared {
+        changed,
+        stop,
+        drawn,
+        hover,
+        motion,
+        pose: shown_pose,
+    } = shared;
     let mut renderer = match Renderer::new(&canvas) {
         Ok(r) => r,
         Err(e) => {
@@ -986,6 +1378,7 @@ fn run(
     let Some(mut overlay) = overlay::Overlay::new(layer) else {
         return;
     };
+    let inbox = tiles::Inbox::new(changed.clone());
     let tick: Tick = Rc::default();
     let again = tick.clone();
     let mut n: u32 = 0;
@@ -1009,6 +1402,10 @@ fn run(
                 canvas.set_width(pw);
                 canvas.set_height(ph);
             }
+            let Some(flat) = frame.camera.flat.try_get_untracked() else {
+                again.borrow_mut().take();
+                return;
+            };
             let shown = frame
                 .camera
                 .view()
@@ -1016,6 +1413,7 @@ fn run(
             let over = hover.borrow().under.mark.clone();
             let look = shown.map(|view| Look {
                 view,
+                flat,
                 pixels: (pw, ph),
                 dpr,
                 accent: renderer.accent,
@@ -1024,37 +1422,62 @@ fn run(
             if look.is_some() && look == last && !changed.get() {
                 // The pointer moves even when nothing else does.
                 follow_pointer(&hover, &drawn.borrow(), frame.on_hover);
+                if let Some(pose) = shown_pose.get() {
+                    report(frame.readout, &pose, hover.borrow().at);
+                }
                 request(&again);
                 return;
             }
             changed.set(false);
             last = look;
-            let pose = shown.map(|v| Pose::new(v.target, v.range_m, v.heading_deg, v.tilt_deg, cw, ch));
-            let (Some(pose), Some(layers), Some(sel), Some(hovered), Some(mk), Some(picked)) = (
+            let pose = shown.map(|v| pose_for(v, flat, cw, ch));
+            let (Some(pose), Some(layers), Some(sel), Some(hovered), Some(mk), Some(picked), Some(sources)) = (
                 pose,
                 frame.layers.try_get_untracked(),
                 frame.selected.try_get_untracked(),
                 frame.hovered.try_get_untracked(),
                 frame.marker.try_get_untracked(),
                 frame.picked_mark.try_get_untracked(),
+                frame.sources.try_get_untracked(),
             ) else {
                 again.borrow_mut().take();
                 return;
             };
+            let (Some(measured), Some(insets)) = (frame.measured.try_get_untracked(), frame.insets.try_get_untracked())
+            else {
+                again.borrow_mut().take();
+                return;
+            };
+            let gl = renderer.gl().clone();
+            let maps = renderer.maps.update(&gl, &pose, layers, Some(&sources), &inbox, now_ms);
+            let (grid, step) = if layers.graticule { grid_for(&pose) } else { (Vec::new(), 0.0) };
+            let places =
+                if layers.places && maps.detail { places_for(&renderer.maps, pose.range_m) } else { Vec::new() };
             let done = frame.units.try_with_untracked(|units| {
-                let spots = renderer.frame(&pose, pw as i32, ph as i32, dpr, units, layers);
+                let spots = renderer.frame(&pose, pw as i32, ph as i32, dpr, units, layers, maps, &grid);
                 let marks = frame.routes.try_with_untracked(|routes| {
-                    let shown = overlay::Shown {
-                        units,
-                        routes,
-                        marker: mk.as_ref(),
-                        selected: &sel,
-                        hovered: hovered.as_deref(),
-                        marks: [over.as_deref(), picked.as_deref()],
-                        labels: layers.labels,
-                    };
-                    overlay.sync(&pose, &spots, &shown)
-                })?;
+                    frame.shapes.try_with_untracked(|shapes| {
+                        frame.symbols.try_with_untracked(|symbols| {
+                            let shown = overlay::Shown {
+                                units,
+                                routes,
+                                marker: mk.as_ref(),
+                                selected: &sel,
+                                hovered: hovered.as_deref(),
+                                marks: [over.as_deref(), picked.as_deref()],
+                                labels: layers.labels,
+                                shapes,
+                                symbols,
+                                places: &places,
+                                measured,
+                                grid: &grid,
+                                grid_step: step,
+                                insets,
+                            };
+                            overlay.sync(&pose, &spots, &shown)
+                        })
+                    })
+                })???;
                 *drawn.borrow_mut() = Drawn { units: spots, marks };
                 Some(())
             });
@@ -1062,6 +1485,8 @@ fn run(
                 again.borrow_mut().take();
                 return;
             }
+            shown_pose.set(Some(pose));
+            report(frame.readout, &pose, hover.borrow().at);
             // Units move and so does the view, whether or not the pointer
             // does.
             follow_pointer(&hover, &drawn.borrow(), frame.on_hover);

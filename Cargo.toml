@@ -14,6 +14,7 @@ infinity-ui = { path = "crates/infinity-ui" }
 leptos = "0.8.20"
 leptos_router = "0.8"
 wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
 

@@ -137,6 +137,17 @@ impl M4 {
         ])
     }
 
+    /// OpenGL orthographic, `half_w` and `half_h` either side of the centre.
+    pub fn ortho(half_w: f64, half_h: f64, near: f64, far: f64) -> Self {
+        let mut m = [0.0; 16];
+        m[0] = 1.0 / half_w;
+        m[5] = 1.0 / half_h;
+        m[10] = -2.0 / (far - near);
+        m[14] = -(far + near) / (far - near);
+        m[15] = 1.0;
+        Self(m)
+    }
+
     /// A view rotation for an eye at the origin looking along `fwd`.
     pub fn view_rotation(fwd: V3, up: V3) -> Self {
         let f = fwd.norm();
@@ -199,6 +210,11 @@ pub fn ned(lat: f64, lon: f64) -> (V3, V3, V3) {
 /// right wing down.
 pub fn body_axes(lat: f64, lon: f64, heading: f64, pitch: f64, roll: f64) -> (V3, V3, V3) {
     let (n, e, d) = ned(lat, lon);
+    axes_in((n, e, d), heading, pitch, roll)
+}
+
+/// Body axes for an attitude, given north, east and down where it is.
+pub fn axes_in((n, e, d): (V3, V3, V3), heading: f64, pitch: f64, roll: f64) -> (V3, V3, V3) {
     let (sh, ch) = heading.sin_cos();
     let (sp, cp) = pitch.sin_cos();
     let (sr, cr) = roll.sin_cos();
@@ -260,6 +276,116 @@ pub fn wrap_deg(lon: f64) -> f64 {
     (lon + 180.0).rem_euclid(360.0) - 180.0
 }
 
+pub fn wrap_rad(lon: f64) -> f64 {
+    use std::f64::consts::PI;
+    (lon + PI).rem_euclid(2.0 * PI) - PI
+}
+
+/// The flat map is Web Mercator on a sphere of radius `A`: `x` east and `y`
+/// north in metres at the equator. It stops here.
+pub const MERCATOR_MAX_LAT_DEG: f64 = 85.051_128_779_806_59;
+/// Its width, once round.
+pub const WORLD_M: f64 = 2.0 * std::f64::consts::PI * A;
+
+pub fn mercator_y(lat: f64) -> f64 {
+    let lat = lat.clamp(-89.9_f64.to_radians(), 89.9_f64.to_radians());
+    A * (std::f64::consts::FRAC_PI_4 + lat / 2.0).tan().ln()
+}
+
+pub fn mercator_lat(y: f64) -> f64 {
+    2.0 * (y / A).exp().atan() - std::f64::consts::FRAC_PI_2
+}
+
+/// Web Mercator tile coordinates, 0..1 across the world: `u` east from
+/// 180° W, `v` south from 85° N.
+pub fn tile_uv(lat: f64, lon: f64) -> (f64, f64) {
+    (0.5 + lon / (2.0 * std::f64::consts::PI), 0.5 - mercator_y(lat) / WORLD_M)
+}
+
+/// The latitude at a tile `v`.
+pub fn tile_lat(v: f64) -> f64 {
+    mercator_lat((0.5 - v) * WORLD_M)
+}
+
+/// Distance along the WGS-84 ellipsoid between two points, and the true
+/// bearing at each end (the second continuing the way, not back). Radians
+/// in, metres and radians out. Vincenty's inverse; nearly antipodal points,
+/// where it does not settle, fall back to a sphere.
+pub fn inverse(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> (f64, f64, f64) {
+    let l = wrap_rad(lon2 - lon1);
+    let u1 = ((1.0 - F) * lat1.tan()).atan();
+    let u2 = ((1.0 - F) * lat2.tan()).atan();
+    let (su1, cu1) = u1.sin_cos();
+    let (su2, cu2) = u2.sin_cos();
+    let mut lambda = l;
+    for _ in 0..200 {
+        let (sl, cl) = lambda.sin_cos();
+        let sin_sigma = ((cu2 * sl).powi(2) + (cu1 * su2 - su1 * cu2 * cl).powi(2)).sqrt();
+        if sin_sigma == 0.0 {
+            return (0.0, 0.0, 0.0);
+        }
+        let cos_sigma = su1 * su2 + cu1 * cu2 * cl;
+        let sigma = sin_sigma.atan2(cos_sigma);
+        let sin_alpha = cu1 * cu2 * sl / sin_sigma;
+        let cos2_alpha = 1.0 - sin_alpha * sin_alpha;
+        let cos_2sm = if cos2_alpha == 0.0 { 0.0 } else { cos_sigma - 2.0 * su1 * su2 / cos2_alpha };
+        let c = F / 16.0 * cos2_alpha * (4.0 + F * (4.0 - 3.0 * cos2_alpha));
+        let next = l + (1.0 - c) * F * sin_alpha
+            * (sigma + c * sin_sigma * (cos_2sm + c * cos_sigma * (-1.0 + 2.0 * cos_2sm * cos_2sm)));
+        if (next - lambda).abs() < 1e-12 {
+            lambda = next;
+            let u_sq = cos2_alpha * (A * A - B * B) / (B * B);
+            let ka = 1.0 + u_sq / 16384.0 * (4096.0 + u_sq * (-768.0 + u_sq * (320.0 - 175.0 * u_sq)));
+            let kb = u_sq / 1024.0 * (256.0 + u_sq * (-128.0 + u_sq * (74.0 - 47.0 * u_sq)));
+            let delta = kb * sin_sigma
+                * (cos_2sm
+                    + kb / 4.0
+                        * (cos_sigma * (-1.0 + 2.0 * cos_2sm * cos_2sm)
+                            - kb / 6.0 * cos_2sm * (-3.0 + 4.0 * sin_sigma * sin_sigma) * (-3.0 + 4.0 * cos_2sm * cos_2sm)));
+            let s = B * ka * (sigma - delta);
+            let (sl, cl) = lambda.sin_cos();
+            let az1 = (cu2 * sl).atan2(cu1 * su2 - su1 * cu2 * cl);
+            let az2 = (cu1 * sl).atan2(-su1 * cu2 + cu1 * su2 * cl);
+            return (s, az1.rem_euclid(2.0 * std::f64::consts::PI), az2.rem_euclid(2.0 * std::f64::consts::PI));
+        }
+        lambda = next;
+    }
+    // A sphere of the mean radius.
+    let r = (2.0 * A + B) / 3.0;
+    let (s1, c1) = lat1.sin_cos();
+    let (s2, c2) = lat2.sin_cos();
+    let d = (s1 * s2 + c1 * c2 * l.cos()).clamp(-1.0, 1.0).acos();
+    let az1 = (l.sin() * c2).atan2(c1 * s2 - s1 * c2 * l.cos());
+    let az2 = (l.sin() * c1).atan2(-c2 * s1 + s2 * c1 * l.cos());
+    (r * d, az1.rem_euclid(2.0 * std::f64::consts::PI), az2.rem_euclid(2.0 * std::f64::consts::PI))
+}
+
+/// Points along the shortest way from `a` to `b` on a sphere, both
+/// included, at most `step` radians apart. Radians in and out.
+pub fn great_circle(a: (f64, f64), b: (f64, f64), step: f64) -> Vec<(f64, f64)> {
+    let unit = |(lat, lon): (f64, f64)| {
+        let (sl, cl) = f64::sin_cos(lat);
+        let (so, co) = f64::sin_cos(lon);
+        v3(cl * co, cl * so, sl)
+    };
+    let (ua, ub) = (unit(a), unit(b));
+    let angle = ua.cross(ub).len().atan2(ua.dot(ub));
+    let steps = (angle / step.max(1e-6)).ceil().max(1.0) as u32;
+    (0..=steps)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(steps);
+            let s = angle.sin();
+            let u = if s < 1e-12 {
+                ua * (1.0 - t) + ub * t
+            } else {
+                ua * (((1.0 - t) * angle).sin() / s) + ub * ((t * angle).sin() / s)
+            }
+            .norm();
+            (u.z.clamp(-1.0, 1.0).asin(), u.y.atan2(u.x))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +434,48 @@ mod tests {
         assert!(hidden_by_earth(eye, lla_to_ecef(0.0, 180f64.to_radians(), 10_000.0)));
         assert!(!hidden_by_earth(eye, lla_to_ecef(0.0, 0.0, 10_000.0)));
         assert!(!hidden_by_earth(eye, lla_to_ecef(0.0, 0.0, 0.0)));
+    }
+
+    fn dms(d: f64, m: f64, s: f64) -> f64 {
+        (d.abs() + m / 60.0 + s / 3600.0).copysign(d).to_radians()
+    }
+
+    #[test]
+    fn vincenty_flinders_peak_to_buninyong() {
+        let (s, a1, a2) = inverse(dms(-37.0, 57.0, 3.72030), dms(144.0, 25.0, 29.52440), dms(-37.0, 39.0, 10.15610), dms(143.0, 55.0, 35.38390));
+        assert!(close(s, 54_972.271, 1e-3), "{s}");
+        assert!(close(a1, dms(306.0, 52.0, 5.37), 1e-6), "{}", a1.to_degrees());
+        // Vincenty gives the reverse azimuth, 127°10′25.07″.
+        assert!(close(a2, dms(307.0, 10.0, 25.07), 1e-6), "{}", a2.to_degrees());
+    }
+
+    #[test]
+    fn inverse_due_east_and_nearly_antipodal() {
+        let (s, a1, _) = inverse(0.0, 0.0, 0.0, 1f64.to_radians());
+        assert!(close(s, 111_319.49, 0.01) && close(a1, std::f64::consts::FRAC_PI_2, 1e-9), "{s}");
+        let (s, _, _) = inverse(0.0, 0.0, 0.5f64.to_radians(), 179.7f64.to_radians());
+        assert!(s > 19_900_000.0 && s < 20_100_000.0, "{s}");
+    }
+
+    #[test]
+    fn mercator_round_trips() {
+        for lat in [-80.0_f64, -33.9, 0.0, 51.5, 85.0] {
+            let y = mercator_y(lat.to_radians());
+            assert!(close(mercator_lat(y).to_degrees(), lat, 1e-9));
+            let (_, v) = tile_uv(lat.to_radians(), 0.0);
+            assert!(close(tile_lat(v).to_degrees(), lat, 1e-9));
+        }
+        let (u, v) = tile_uv(MERCATOR_MAX_LAT_DEG.to_radians(), -std::f64::consts::PI);
+        assert!(close(u, 0.0, 1e-12) && close(v, 0.0, 1e-9), "{u} {v}");
+    }
+
+    #[test]
+    fn great_circle_ends_where_asked() {
+        let (a, b) = ((0.1, 0.2), (0.7, -1.5));
+        let line = great_circle(a, b, 0.01);
+        assert!(line.len() > 100);
+        let last = line[line.len() - 1];
+        assert!(close(line[0].0, a.0, 1e-12) && close(last.0, b.0, 1e-12) && close(last.1, b.1, 1e-12));
     }
 
     #[test]

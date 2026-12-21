@@ -1,7 +1,6 @@
-//! The line-art base map: Natural Earth coastlines, a land mask and the
-//! graticule. Formats are described in `tools/globe-data.py`.
-
-use super::math::lla_to_ecef;
+//! The built-in base map, for the whole world: Natural Earth 1:50m
+//! coastlines and a land mask. Formats are described in
+//! `tools/globe-data.py`; closer in, `basetile` has more detail.
 
 static COAST: &[u8] = include_bytes!("data/coast.bin");
 static LAND: &[u8] = include_bytes!("data/land.bin");
@@ -18,13 +17,8 @@ fn i16_at(b: &[u8], i: usize) -> Option<i16> {
     Some(i16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?))
 }
 
-fn push_deg(out: &mut Vec<f32>, lat_deg: f64, lon_deg: f64) {
-    let p = lla_to_ecef(lat_deg.to_radians(), lon_deg.to_radians(), 0.0);
-    out.extend_from_slice(&p.f32());
-}
-
-/// Coastlines as `GL_LINES` vertex pairs, ECEF metres.
-pub fn coastlines() -> Vec<f32> {
+/// Coastlines as segments, each two `(lat, lon)` in degrees.
+pub fn coast_segments() -> Vec<(f64, f64)> {
     let b = COAST;
     let mut out = Vec::new();
     let Some(lines) = u32_at(b, 0) else {
@@ -45,28 +39,10 @@ pub fn coastlines() -> Vec<f32> {
                 f64::from(lon) * 180.0 / 32767.0,
             );
             if let Some(q) = prev {
-                push_deg(&mut out, q.0, q.1);
-                push_deg(&mut out, p.0, p.1);
+                out.push(q);
+                out.push(p);
             }
             prev = Some(p);
-        }
-    }
-    out
-}
-
-/// Every 10°, as `GL_LINES` vertex pairs.
-pub fn graticule() -> Vec<f32> {
-    let mut out = Vec::new();
-    for lon in (-180..180).step_by(10) {
-        for lat in -90..90 {
-            push_deg(&mut out, f64::from(lat), f64::from(lon));
-            push_deg(&mut out, f64::from(lat + 1), f64::from(lon));
-        }
-    }
-    for lat in (-80..=80).step_by(10) {
-        for lon in -180..180 {
-            push_deg(&mut out, f64::from(lat), f64::from(lon));
-            push_deg(&mut out, f64::from(lat), f64::from(lon + 1));
         }
     }
     out
@@ -99,9 +75,9 @@ mod tests {
 
     #[test]
     fn data_decodes() {
-        let c = coastlines();
-        assert!(c.len() > 300_000, "{}", c.len());
-        assert_eq!(c.len() % 6, 0);
+        let c = coast_segments();
+        assert!(c.len() > 100_000, "{}", c.len());
+        assert_eq!(c.len() % 2, 0);
         let (w, h, m) = land_mask();
         assert_eq!((w, h), (4096, 2048));
         assert_eq!(m.len(), (w * h) as usize);

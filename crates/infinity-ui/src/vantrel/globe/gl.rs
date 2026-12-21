@@ -2,8 +2,8 @@
 
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    HtmlCanvasElement, WebGlBuffer, WebGlProgram, WebGlRenderingContext as Gl, WebGlShader,
-    WebGlTexture, WebGlUniformLocation,
+    HtmlCanvasElement, HtmlImageElement, WebGlBuffer, WebGlFramebuffer, WebGlProgram, WebGlRenderbuffer,
+    WebGlRenderingContext as Gl, WebGlShader, WebGlTexture, WebGlUniformLocation,
 };
 
 pub fn context(canvas: &HtmlCanvasElement) -> Option<Gl> {
@@ -13,6 +13,7 @@ pub fn context(canvas: &HtmlCanvasElement) -> Option<Gl> {
         ("antialias", true),
         ("premultipliedAlpha", true),
         ("depth", true),
+        ("stencil", false),
     ] {
         let _ = js_sys::Reflect::set(&options, &key.into(), &JsValue::from_bool(value));
     }
@@ -106,6 +107,89 @@ pub fn luminance(gl: &Gl, w: u32, h: u32, data: &[u8]) -> Option<WebGlTexture> {
     gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, Gl::LINEAR as i32);
     gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::REPEAT as i32);
     gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+    Some(t)
+}
+
+/// An empty RGBA texture of a size, clamped at the edges.
+pub fn rgba(gl: &Gl, w: i32, h: i32, filter: u32) -> Option<WebGlTexture> {
+    let t = gl.create_texture()?;
+    gl.bind_texture(Gl::TEXTURE_2D, Some(&t));
+    gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_opt_u8_array(
+        Gl::TEXTURE_2D,
+        0,
+        Gl::RGBA as i32,
+        w,
+        h,
+        0,
+        Gl::RGBA,
+        Gl::UNSIGNED_BYTE,
+        None,
+    )
+    .ok()?;
+    clamp(gl, filter);
+    Some(t)
+}
+
+/// Clamp the bound texture at its edges and filter it so.
+pub fn clamp(gl: &Gl, filter: u32) {
+    gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MIN_FILTER, filter as i32);
+    gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_MAG_FILTER, filter as i32);
+    gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_S, Gl::CLAMP_TO_EDGE as i32);
+    gl.tex_parameteri(Gl::TEXTURE_2D, Gl::TEXTURE_WRAP_T, Gl::CLAMP_TO_EDGE as i32);
+}
+
+/// A texture to draw into, with a stencil buffer if asked for.
+pub struct Target {
+    pub fb: WebGlFramebuffer,
+    pub texture: WebGlTexture,
+    pub size: i32,
+    _stencil: Option<WebGlRenderbuffer>,
+}
+
+impl Target {
+    pub fn new(gl: &Gl, size: i32, filter: u32, stencil: bool) -> Option<Self> {
+        let texture = rgba(gl, size, size, filter)?;
+        let fb = gl.create_framebuffer()?;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&fb));
+        gl.framebuffer_texture_2d(Gl::FRAMEBUFFER, Gl::COLOR_ATTACHMENT0, Gl::TEXTURE_2D, Some(&texture), 0);
+        let rb = if stencil {
+            let rb = gl.create_renderbuffer()?;
+            gl.bind_renderbuffer(Gl::RENDERBUFFER, Some(&rb));
+            gl.renderbuffer_storage(Gl::RENDERBUFFER, Gl::STENCIL_INDEX8, size, size);
+            gl.framebuffer_renderbuffer(Gl::FRAMEBUFFER, Gl::STENCIL_ATTACHMENT, Gl::RENDERBUFFER, Some(&rb));
+            gl.bind_renderbuffer(Gl::RENDERBUFFER, None);
+            Some(rb)
+        } else {
+            None
+        };
+        let complete = gl.check_framebuffer_status(Gl::FRAMEBUFFER) == Gl::FRAMEBUFFER_COMPLETE;
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, None);
+        complete.then_some(Self {
+            fb,
+            texture,
+            size,
+            _stencil: rb,
+        })
+    }
+
+    /// Draw into it, all of it.
+    pub fn bind(&self, gl: &Gl) {
+        gl.bind_framebuffer(Gl::FRAMEBUFFER, Some(&self.fb));
+        gl.viewport(0, 0, self.size, self.size);
+    }
+}
+
+/// A texture from a loaded image, as it is: no colour conversion and no
+/// premultiplying, so heights encoded in colour survive.
+pub fn image_texture(gl: &Gl, image: &HtmlImageElement, filter: u32) -> Option<WebGlTexture> {
+    let t = gl.create_texture()?;
+    gl.bind_texture(Gl::TEXTURE_2D, Some(&t));
+    gl.pixel_storei(Gl::UNPACK_COLORSPACE_CONVERSION_WEBGL, Gl::NONE as i32);
+    gl.pixel_storei(Gl::UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.pixel_storei(Gl::UNPACK_FLIP_Y_WEBGL, 0);
+    gl.tex_image_2d_with_u32_and_u32_and_image(Gl::TEXTURE_2D, 0, Gl::RGBA as i32, Gl::RGBA, Gl::UNSIGNED_BYTE, image)
+        .ok()?;
+    clamp(gl, filter);
     Some(t)
 }
 

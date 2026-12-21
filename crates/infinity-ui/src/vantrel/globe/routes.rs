@@ -4,7 +4,7 @@
 use web_sys::{Document, Element};
 
 use super::camera::Pose;
-use super::math::{V3, hidden_by_earth, lla_to_ecef, ned};
+use super::math::{V3, ned, wrap_rad};
 use super::{GeoPoint, Side};
 
 /// A point a [`GlobeRoute`] goes through.
@@ -44,9 +44,12 @@ const CLEAR_STEP_PX: f64 = 6.0;
 /// What is further off the screen than this is not drawn to.
 const FAR_OFF_PX: f64 = 1.0e5;
 
+/// Latitude, longitude (radians) and altitude.
+pub type Lla = (f64, f64, f64);
+
 impl RoutePoint {
-    fn ecef(&self) -> V3 {
-        lla_to_ecef(self.at.lat_deg.to_radians(), self.at.lon_deg.to_radians(), self.alt_m)
+    fn lla(&self) -> Lla {
+        (self.at.lat_deg.to_radians(), self.at.lon_deg.to_radians(), self.alt_m)
     }
 
     /// Straight up.
@@ -56,31 +59,54 @@ impl RoutePoint {
 }
 
 /// From `a` the shortest way to `b`, which comes last; `a` is left out.
-fn leg(a: &RoutePoint, b: &RoutePoint) -> Vec<V3> {
+fn leg(a: &RoutePoint, b: &RoutePoint) -> Vec<Lla> {
     let (up_a, up_b) = (a.up(), b.up());
     let angle = up_a.cross(up_b).len().atan2(up_a.dot(up_b));
     let steps = (angle / BEND_RAD).ceil().max(1.0) as u32;
-    let mut points: Vec<V3> = (1..steps)
+    let mut points: Vec<Lla> = (1..steps)
         .map(|i| {
             let t = f64::from(i) / f64::from(steps);
             let up = (up_a * ((1.0 - t) * angle).sin() + up_b * (t * angle).sin()).norm();
-            lla_to_ecef(up.z.asin(), up.y.atan2(up.x), a.alt_m + (b.alt_m - a.alt_m) * t)
+            (up.z.clamp(-1.0, 1.0).asin(), up.y.atan2(up.x), a.alt_m + (b.alt_m - a.alt_m) * t)
         })
         .collect();
-    points.push(b.ecef());
+    points.push(b.lla());
     points
 }
 
-fn line(route: &GlobeRoute) -> Vec<V3> {
-    let first = route.points.first().map(RoutePoint::ecef);
-    first
-        .into_iter()
-        .chain(route.points.windows(2).flat_map(|ends| leg(&ends[0], &ends[1])))
+/// A route's line, and where each of its points is in it.
+fn line(route: &GlobeRoute) -> Line {
+    let mut points: Vec<Lla> = route.points.first().map(RoutePoint::lla).into_iter().collect();
+    let mut at = vec![0; route.points.len().min(1)];
+    for ends in route.points.windows(2) {
+        points.extend(leg(&ends[0], &ends[1]));
+        at.push(points.len() - 1);
+    }
+    Line { points, at }
+}
+
+struct Line {
+    points: Vec<Lla>,
+    at: Vec<usize>,
+}
+
+/// Where each point of a line is on screen, if it can be seen. On the flat
+/// map each is taken on the copy of the world next to the one before, so
+/// the line is not broken at the date line.
+pub fn spots(pose: &Pose, line: &[Lla]) -> Vec<Option<(f64, f64)>> {
+    let mut near = line.first().map_or(0.0, |p| pose.drawn_lon(p.1));
+    line.iter()
+        .map(|&(lat, lon, alt)| {
+            near += wrap_rad(lon - near);
+            let p = pose.world_near(lat, lon, alt, near);
+            let seen = (!pose.hidden(p)).then(|| pose.project(p)).flatten();
+            seen.filter(|(x, y)| x.abs() < FAR_OFF_PX && y.abs() < FAR_OFF_PX)
+        })
         .collect()
 }
 
 /// An SVG path through points on the screen, broken where there are none.
-fn path(points: impl Iterator<Item = Option<(f64, f64)>>) -> String {
+pub fn path(points: impl Iterator<Item = Option<(f64, f64)>>) -> String {
     let mut d = String::new();
     let mut drawing = false;
     for point in points {
@@ -127,7 +153,7 @@ pub struct Routes {
     svg: Element,
     /// What `lines` was worked out from.
     routes: Vec<GlobeRoute>,
-    lines: Vec<Vec<V3>>,
+    lines: Vec<Line>,
     /// The line and the diamonds of each route, kept for the next ones.
     drawn: Vec<(Element, Element)>,
 }
@@ -170,10 +196,6 @@ impl Routes {
             self.drawn.push((line, marks));
         }
 
-        let spot = |p: V3| {
-            let seen = (!hidden_by_earth(pose.eye, p)).then(|| pose.project(p)).flatten();
-            seen.filter(|(x, y)| x.abs() < FAR_OFF_PX && y.abs() < FAR_OFF_PX)
-        };
         let mut all = Vec::new();
         for (i, (line, marks)) in self.drawn.iter().enumerate() {
             let Some(route) = routes.get(i) else {
@@ -181,10 +203,11 @@ impl Routes {
                 let _ = marks.set_attribute("d", "");
                 continue;
             };
-            let spots: Vec<_> = self.lines[i].iter().map(|p| spot(*p)).collect();
+            let Line { points, at } = &self.lines[i];
+            let spots = spots(pose, points);
             let mut diamonds = String::new();
             for (j, point) in route.points.iter().enumerate().filter(|(_, p)| p.mark.is_some()) {
-                if let Some((x, y)) = spot(point.ecef()) {
+                if let Some(Some((x, y))) = at.get(j).and_then(|k| spots.get(*k)).copied() {
                     let big = point.id.is_some() && standing.contains(&point.id.as_deref());
                     diamonds.push_str(&diamond((x, y), if big { BIG_MARK_HALF_PX } else { MARK_HALF_PX }));
                     let ends = spots.windows(2).filter_map(|ends| Some((ends[0]?, ends[1]?)));
@@ -210,7 +233,6 @@ impl Routes {
 
 #[cfg(test)]
 mod tests {
-    use super::super::math::ecef_to_lla;
     use super::*;
 
     fn point(lat_deg: f64, lon_deg: f64, alt_m: f64) -> RoutePoint {
@@ -226,14 +248,14 @@ mod tests {
         let (a, b) = (point(50.0, -120.0, 4_000.0), point(50.0, 0.0, 8_000.0));
         let points = leg(&a, &b);
         assert!(points.len() > 250, "{}", points.len());
-        let end = points[points.len() - 1];
-        assert!((end - b.ecef()).len() < 1e-3);
+        assert_eq!(points[points.len() - 1], b.lla());
         // The shortest way goes far north of both, and climbs steadily.
-        let (lat, lon, alt) = ecef_to_lla(points[points.len() / 2 - 1]);
+        let (lat, lon, alt) = points[points.len() / 2 - 1];
         assert!(lat.to_degrees() > 66.0, "{}", lat.to_degrees());
         assert!((lon.to_degrees() + 60.0).abs() < 0.5 && (alt - 6_000.0).abs() < 20.0, "{lon} {alt}");
         // None of it dips under the ground.
-        assert!(points.windows(2).all(|p| (p[1] - p[0]).len() < 30_000.0));
+        let ecef = |(lat, lon, alt): Lla| super::super::math::lla_to_ecef(lat, lon, alt);
+        assert!(points.windows(2).all(|p| (ecef(p[1]) - ecef(p[0])).len() < 30_000.0));
         assert_eq!(leg(&a, &a).len(), 1);
     }
 
@@ -243,8 +265,18 @@ mod tests {
             points: vec![point(0.0, 0.0, 0.0), point(0.0, 0.1, 0.0), point(0.1, 0.1, 0.0)],
             ..GlobeRoute::default()
         };
-        assert_eq!(line(&route).len(), 3);
-        assert!(line(&GlobeRoute::default()).is_empty());
+        let l = line(&route);
+        assert_eq!(l.points.len(), 3);
+        assert_eq!(l.at, [0, 1, 2]);
+        assert!(line(&GlobeRoute::default()).points.is_empty());
+        let far = GlobeRoute {
+            points: vec![point(0.0, 0.0, 0.0), point(0.0, 10.0, 0.0), point(0.0, 10.1, 0.0)],
+            ..GlobeRoute::default()
+        };
+        let l = line(&far);
+        assert_eq!(l.at.len(), 3);
+        assert_eq!(l.points[l.at[1]], far.points[1].lla());
+        assert_eq!(l.at[2], l.points.len() - 1);
     }
 
     #[test]
