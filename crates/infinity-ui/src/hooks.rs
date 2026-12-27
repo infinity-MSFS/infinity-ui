@@ -57,7 +57,8 @@ pub fn use_clipboard(reset_after: Duration) -> (Signal<bool>, impl Fn(String) + 
         copied.set(true);
         set_timeout(
             move || {
-                if generation.with_value(|g| g.get()) == genr {
+                // `None` once the component that copied is gone.
+                if generation.try_with_value(|g| g.get()) == Some(genr) {
                     copied.set(false);
                 }
             },

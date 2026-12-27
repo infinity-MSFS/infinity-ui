@@ -323,7 +323,8 @@ pub fn AnimatedPage(#[prop(into, optional)] class: String, children: Children) -
         animating.set(true);
         set_timeout(
             move || {
-                if generation.with_value(|g| g.get()) == current {
+                // `None` once the page was left before its animation ended.
+                if generation.try_with_value(|g| g.get()) == Some(current) {
                     animating.set(false);
                 }
             },
